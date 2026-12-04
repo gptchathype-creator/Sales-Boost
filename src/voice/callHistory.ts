@@ -3,6 +3,8 @@
  * Persists only for process lifetime.
  */
 
+import { sanitizeTranscriptText } from './transcriptSanitizer';
+
 export interface TranscriptTurn {
   role: 'manager' | 'client';
   text: string;
@@ -12,6 +14,7 @@ export interface VoiceCallRecord {
   callId: string;
   to: string;
   startedAt: string; // ISO
+  connectedAt?: string | null; // ISO
   transcript: TranscriptTurn[];
   /** Voximplant call session history id (used to fetch logs/transcripts). */
   voxSessionId?: number | null;
@@ -26,11 +29,12 @@ function normalizePhone(v: string): string {
   return digits ? '+' + digits : v;
 }
 
-export function addCall(callId: string, to: string): void {
+export function addCall(callId: string, to: string, startedAt = new Date().toISOString()): void {
   const record: VoiceCallRecord = {
     callId,
     to: normalizePhone(to),
-    startedAt: new Date().toISOString(),
+    startedAt,
+    connectedAt: null,
     transcript: [],
     voxSessionId: null,
   };
@@ -40,6 +44,13 @@ export function addCall(callId: string, to: string): void {
     const removed = calls.pop();
     if (removed) byCallId.delete(removed.callId);
   }
+}
+
+export function markCallConnected(callId: string, connectedAt: Date = new Date()): void {
+  const record = byCallId.get(callId);
+  if (!record) return;
+  if (record.connectedAt) return;
+  record.connectedAt = connectedAt.toISOString();
 }
 
 export function setVoxSessionId(callId: string, voxSessionId: number): void {
@@ -52,10 +63,11 @@ export function setVoxSessionId(callId: string, voxSessionId: number): void {
 }
 
 export function appendTranscript(callId: string, role: 'manager' | 'client', text: string): void {
-  if (!text || !text.trim()) return;
+  const sanitizedText = sanitizeTranscriptText(text);
+  if (!sanitizedText) return;
   const record = byCallId.get(callId);
   if (!record) return;
-  record.transcript.push({ role, text: text.trim() });
+  record.transcript.push({ role, text: sanitizedText });
 }
 
 export function getCallHistory(limit: number = 50): VoiceCallRecord[] {

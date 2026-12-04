@@ -1,4 +1,5 @@
-import { openai } from './lib/openaiClient';
+import { compatibleChatTemperature, openai } from './lib/openaiClient';
+import { config } from './config';
 import { EvaluationResult, EvaluationResultSchema } from './types';
 import { prisma } from './db';
 
@@ -18,7 +19,7 @@ export async function evaluateAttempt(input: EvaluationInput): Promise<Evaluatio
   
   try {
     const response = await openai.chat.completions.create({
-      model: 'gpt-4-turbo-preview',
+      model: config.openaiChatModel,
       messages: [
         {
           role: 'system',
@@ -42,7 +43,7 @@ export async function evaluateAttempt(input: EvaluationInput): Promise<Evaluatio
         },
       ],
       response_format: { type: 'json_object' },
-      temperature: 0.3,
+      ...compatibleChatTemperature(config.openaiChatModel, 0.3),
     });
 
     const content = response.choices[0]?.message?.content;
@@ -57,7 +58,7 @@ export async function evaluateAttempt(input: EvaluationInput): Promise<Evaluatio
       // Try to fix JSON with another LLM call
       console.error('JSON parse error, attempting fix...');
       const fixedResponse = await openai.chat.completions.create({
-        model: 'gpt-4-turbo-preview',
+        model: config.openaiChatModel,
         messages: [
           {
             role: 'system',
@@ -69,7 +70,7 @@ export async function evaluateAttempt(input: EvaluationInput): Promise<Evaluatio
           },
         ],
         response_format: { type: 'json_object' },
-        temperature: 0.1,
+        ...compatibleChatTemperature(config.openaiChatModel, 0.1),
       });
 
       const fixedContent = fixedResponse.choices[0]?.message?.content;

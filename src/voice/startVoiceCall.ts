@@ -30,11 +30,23 @@ function isPublicHttpUrl(value: string): boolean {
   }
 }
 
-export type VoiceCallScenario = 'dialog' | 'realtime' | 'realtime_pure';
+export type VoiceCallScenario = 'dialog' | 'realtime' | 'realtime_pure' | 'yandex_realtime_test' | 'comet_realtime_test' | 'openai_realtime' | 'pipecat';
 
 export interface StartVoiceCallOptions {
   /** 'dialog' = our LLM (voice_dialog), 'realtime' = OpenAI Realtime. Default: 'dialog'. */
   scenario?: VoiceCallScenario;
+  /** Optional prompt passed to Voximplant realtime_pure scenario as customData.instructions. */
+  instructions?: string;
+  /** ElevenLabs voice id passed to external voice scenarios as customData.elevenlabs_voice_id. */
+  elevenLabsVoiceId?: string | null;
+  /** Internal customer voice row id, useful for diagnostics. */
+  customerVoiceId?: string | null;
+  /** Caller-supplied id used by isolated realtime bridges that must register before StartScenarios. */
+  callId?: string;
+  /** Short-lived secret used to authenticate Voximplant to the isolated media WebSocket. */
+  streamToken?: string;
+  /** Separate per-call authentication for production lifecycle webhooks. */
+  webhookToken?: string;
 }
 
 export interface StartVoiceCallResult {
@@ -93,10 +105,11 @@ export async function startVoiceCall(
   options: StartVoiceCallOptions = {}
 ): Promise<StartVoiceCallResult | StartVoiceCallError> {
   const { scenario = 'dialog' } = options;
+  if (scenario === 'pipecat') return { error: 'Pipecat запускается через двухфазный модуль звонков по плану.' };
   const accountId = process.env.VOX_ACCOUNT_ID;
   const apiKey = process.env.VOX_API_KEY;
   const appId = process.env.VOX_APP_ID;
-  const { baseUrl, eventUrl } = resolveVoiceCallUrls();
+  const { baseUrl, eventUrl, eventUrlBase } = resolveVoiceCallUrls();
 
   if (!accountId || !apiKey || !appId) {
     return { error: 'VOX_ACCOUNT_ID, VOX_API_KEY, VOX_APP_ID must be set in env.' };
@@ -106,29 +119,76 @@ export async function startVoiceCall(
     return { error: 'Invalid phone number.' };
   }
 
-  const callId = randomUUID();
+  const callId = options.callId?.trim() || randomUUID();
 
   let scriptName: string;
   let ruleName: string;
   let customData: Record<string, unknown>;
 
-  if (scenario === 'realtime_pure') {
+  if (scenario === 'openai_realtime') {
+    if (!baseUrl || !options.streamToken || !options.webhookToken) {
+      return { error: 'Production OpenAI Realtime requires a public media URL and per-call authentication tokens.' };
+    }
+    scriptName = process.env.VOX_OPENAI_REALTIME_SCENARIO_NAME || 'voice_openai_realtime';
+    ruleName = process.env.VOX_OPENAI_REALTIME_RULE_NAME || 'voice_openai_realtime_rule';
+    customData = {
+      call_id: callId, to: toNormalized,
+      event_url: `${eventUrlBase || baseUrl}/webhooks/vox-openai-realtime`,
+      event_token: options.webhookToken,
+      stream_url: baseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')
+        + `/voice/openai-realtime?call_id=${encodeURIComponent(callId)}&token=${encodeURIComponent(options.streamToken)}`,
+      caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
+    };
+  } else if (scenario === 'comet_realtime_test') {
+    if (!baseUrl) {
+      return { error: 'VOICE_DIALOG_BASE_URL or MINI_APP_URL must be set for Comet Realtime test.' };
+    }
+    if (!options.streamToken) {
+      return { error: 'streamToken must be set for Comet Realtime test.' };
+    }
+    scriptName = process.env.VOX_COMET_REALTIME_SCENARIO_NAME || 'voice_comet_realtime_test';
+    ruleName = process.env.VOX_COMET_REALTIME_RULE_NAME || 'voice_comet_realtime_test_rule';
+    const streamUrl = baseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')
+      + `/voice/comet-realtime-test?call_id=${encodeURIComponent(callId)}&token=${encodeURIComponent(options.streamToken)}`;
+    customData = {
+      call_id: callId,
+      to: toNormalized,
+      event_url: `${eventUrlBase || baseUrl}/webhooks/vox-comet-realtime-test`,
+      stream_url: streamUrl,
+      caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
+    };
+  } else if (scenario === 'yandex_realtime_test') {
+    if (!baseUrl) {
+      return { error: 'VOICE_DIALOG_BASE_URL or MINI_APP_URL must be set for Yandex Realtime test.' };
+    }
+    if (!options.streamToken) {
+      return { error: 'streamToken must be set for Yandex Realtime test.' };
+    }
+    scriptName = process.env.VOX_YANDEX_REALTIME_SCENARIO_NAME || 'voice_yandex_realtime_test';
+    ruleName = process.env.VOX_YANDEX_REALTIME_RULE_NAME || 'voice_yandex_realtime_test_rule';
+    const streamUrl = baseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')
+      + `/voice/yandex-realtime-test?call_id=${encodeURIComponent(callId)}&token=${encodeURIComponent(options.streamToken)}`;
+    customData = {
+      call_id: callId,
+      to: toNormalized,
+      event_url: `${eventUrlBase || baseUrl}/webhooks/vox-yandex-realtime-test`,
+      stream_url: streamUrl,
+      caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
+    };
+  } else if (scenario === 'realtime_pure') {
     scriptName = process.env.VOX_REALTIME_PURE_SCENARIO_NAME || 'voice_realtime_pure';
     ruleName = process.env.VOX_REALTIME_PURE_RULE_NAME || 'voice_realtime_pure_rule';
-    const openaiApiKey = process.env.OPENAI_API_KEY || '';
-    if (!openaiApiKey || openaiApiKey.length < 10) {
-      return { error: 'OPENAI_API_KEY must be set in env for Realtime Pure scenario.' };
-    }
     customData = {
       call_id: callId,
       to: toNormalized,
       event_url: eventUrl,
       caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
-      openai_api_key: openaiApiKey,
-      model: getRealtimeModel(),
-      realtime_reasoning_effort: getRealtimeReasoningEffort(),
+      elevenlabs_voice_id: options.elevenLabsVoiceId?.trim() || undefined,
+      customer_voice_id: options.customerVoiceId?.trim() || undefined,
+      instructions: options.instructions,
     };
-    // No dialog_url: full script is in the scenario prompt.
+    // The current realtime_pure Voximplant scenario uses ElevenLabs Agent.
+    // Never pass provider API keys in customData: Voximplant writes it to call logs.
   } else if (scenario === 'realtime') {
     scriptName = process.env.VOX_REALTIME_SCENARIO_NAME || 'voice_realtime';
     ruleName = process.env.VOX_REALTIME_RULE_NAME || 'voice_realtime_rule';
@@ -141,9 +201,12 @@ export async function startVoiceCall(
       to: toNormalized,
       event_url: eventUrl,
       caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
+      elevenlabs_voice_id: options.elevenLabsVoiceId?.trim() || undefined,
+      customer_voice_id: options.customerVoiceId?.trim() || undefined,
       openai_api_key: openaiApiKey,
       model: getRealtimeModel(),
       realtime_reasoning_effort: getRealtimeReasoningEffort(),
+      instructions: options.instructions,
     };
     // When baseUrl is set, pass dialog_url so Realtime uses our algorithm (virtual client) via function calling.
     if (baseUrl) {
@@ -165,6 +228,8 @@ export async function startVoiceCall(
       to: toNormalized,
       event_url: eventUrl,
       caller_id: process.env.VOX_CALLER_ID ? normalizePhone(process.env.VOX_CALLER_ID) : undefined,
+      elevenlabs_voice_id: options.elevenLabsVoiceId?.trim() || undefined,
+      customer_voice_id: options.customerVoiceId?.trim() || undefined,
       tag: null,
       dialog_url: dialogUrl,
     };

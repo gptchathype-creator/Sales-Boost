@@ -1,4 +1,5 @@
 // @ts-nocheck
+import './instrument';
 import { Telegraf, Scenes, session, Context } from 'telegraf';
 import { config } from './config';
 import { handleStart, handleNameInput, showMainMenu, showMainMenuContent } from './handlers/start';
@@ -8,14 +9,36 @@ import { handleSettings, handleSettingsCallback } from './handlers/settings';
 import { sendCSV, isAdmin } from './utils';
 import { initCommandsMenu, setDefaultCommands, setChatCommands } from './commandsMenu';
 import { prisma } from './db';
-import { startServer } from './server';
+import { startServer, closeHttpServer } from './server';
+import { flushProductAnalytics } from './analytics/productAnalytics';
+import * as Sentry from '@sentry/node';
 import { startTunnel } from './tunnel';
 import { registerManagerMessageHandlers } from './bot';
 import { isTtsEnabled } from './voice/tts';
 import { resolveVoiceCallUrls } from './voice/startVoiceCall';
 import { seedCityDictionaryIfNeeded } from './data/cityDictionary';
+import { seedCallReportProblemCatalog } from './voice/problemCatalog';
 
 const bot = new Telegraf(config.botToken);
+let stopping = false;
+async function shutdown(signal: string) {
+  if (stopping) return;
+  stopping = true;
+  const deadline = setTimeout(() => process.exit(1), 10000);
+  deadline.unref();
+  try { bot.stop(signal); } catch { /* HTTP-only deployments do not start polling. */ }
+  try {
+    await closeHttpServer();
+    await flushProductAnalytics();
+    await Sentry.flush(3000);
+    await prisma.$disconnect();
+    clearTimeout(deadline);
+    process.exit(0);
+  } catch (error) { console.error('[shutdown]', error); process.exit(1); }
+}
+process.once('SIGINT', () => { void shutdown('SIGINT'); });
+process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
+
 
 // Registration scene (prompt is sent from /start handler before entering)
 const registrationScene = new Scenes.BaseScene('registration');
@@ -282,6 +305,10 @@ async function seedIfNeeded() {
   if (seededCities > 0) {
     console.log(`Seeded city dictionary with ${seededCities} cities.`);
   }
+  const syncedProblems = await seedCallReportProblemCatalog(prisma);
+  if (syncedProblems > 0) {
+    console.log(`Synced call report problem catalog with ${syncedProblems} items.`);
+  }
 
   const existingTest = await prisma.test.findFirst({
     where: { isActive: true },
@@ -430,8 +457,7 @@ async function main() {
     }
     console.log('      TTS:', isTtsEnabled() ? 'enabled (OpenAI)' : 'disabled');
 
-    process.once('SIGINT', () => bot.stop('SIGINT'));
-    process.once('SIGTERM', () => bot.stop('SIGTERM'));
+
   } catch (error) {
     console.error('[ERROR] Failed to start:', error instanceof Error ? error.message : error);
     if (error instanceof Error && error.stack) {

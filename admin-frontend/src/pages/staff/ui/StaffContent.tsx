@@ -1,5 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../../../entities/session';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  fetchTrainerHistory,
+  fetchTrainerProfile,
+  type TrainerProfile,
+  type TrainerSessionSummary,
+} from '../../../shared/api/trainer';
+import { ratingClass, scoreBarColor } from '../../../shared/lib/admin-panel/utils';
+import { BrutalCard } from '../../../shared/ui/brutal-card';
 import {
   Card,
   CardBody,
@@ -11,23 +19,6 @@ import {
 } from '@heroui/react';
 
 const API_BASE = '';
-
-const isDevHost =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' ||
-    window.location.hostname === '127.0.0.1' ||
-    window.location.hostname.endsWith('.lhr.life'));
-
-type Attempt = {
-  id: number | string;
-  type: 'attempt' | 'training';
-  sessionId?: number;
-  userName: string;
-  totalScore: number | null;
-  qualityTag: string | null;
-  summary?: string | null;
-  finishedAt?: string | null;
-};
 
 type TrainingMessage = {
   id: number;
@@ -58,64 +49,196 @@ type WebTestHistoryItem = {
   result?: WebTestResult | null;
 };
 
-const mockStaffProfile = {
-  name: 'Иван Петров',
-  level: 'Middle',
-  position: 'Менеджер по продажам',
-  targetScore: 85,
-};
-
-const mockStaffStats = {
-  totalTests: 24,
-  avgScore: 76.3,
-  bestScore: 92,
-  passRate: 79,
-  lastTraining: '2026-02-28T14:30:00Z',
-  strengths: ['Приветствие', 'Выявление потребностей', 'Презентация'],
-  weaknesses: ['Закрытие сделки', 'Работа с возражениями'],
-  recentScores: [72, 78, 65, 82, 88, 71, 76, 85, 79, 92],
-};
-
-const mockStaffTrainings: Attempt[] = [
-  { id: 1, type: 'training', sessionId: 101, userName: 'Иван Петров', totalScore: 78.5, qualityTag: 'Средне', summary: 'Обработка входящего лида — хорошее приветствие, слабое закрытие.', finishedAt: '2026-02-28T10:15:00Z' },
-  { id: 2, type: 'training', sessionId: 102, userName: 'Иван Петров', totalScore: 82.3, qualityTag: 'Хорошо', summary: 'Холодный звонок — уверенная работа с возражениями.', finishedAt: '2026-02-25T15:40:00Z' },
-  { id: 3, type: 'attempt', userName: 'Иван Петров', totalScore: 74.1, qualityTag: 'Средне', summary: 'Презентация автомобиля — слабая аргументация преимуществ.', finishedAt: '2026-02-20T12:05:00Z' },
-  { id: 4, type: 'training', sessionId: 103, userName: 'Иван Петров', totalScore: 92.0, qualityTag: 'Отлично', summary: 'Работа с VIP-клиентом — отлично выстроенный контакт.', finishedAt: '2026-02-15T09:30:00Z' },
-  { id: 5, type: 'attempt', userName: 'Иван Петров', totalScore: 65.0, qualityTag: 'Плохо', summary: 'Обработка жалобы — эмоциональная реакция, потеря контроля.', finishedAt: '2026-02-10T16:20:00Z' },
-];
-
 const STAFF_WEB_HISTORY_STORAGE_KEY = 'staff_web_test_history_v1';
+
+function trainerQualityTag(score: number | null) {
+  if (score == null) return null;
+  if (score >= 85) return 'Отлично';
+  if (score >= 76) return 'Хорошо';
+  if (score >= 50) return 'Средне';
+  return 'Нужно улучшить';
+}
+
+function trainerFailureReasonLabel(reason: string | null | undefined) {
+  if (!reason) return null;
+  const base = reason.split(':')[0];
+  const labels: Record<string, string> = {
+    PROFANITY: 'Недопустимая лексика',
+    BAD_TONE: 'Грубый / враждебный тон',
+    IGNORED_QUESTIONS: 'Игнорирование вопросов клиента',
+    POOR_COMMUNICATION: 'Низкое качество коммуникации',
+    REPEATED_LOW_EFFORT: 'Повторные некачественные ответы',
+    REPEATED_LOW_QUALITY: 'Повторные некачественные/формальные ответы',
+    DISENGAGEMENT: 'Менеджер завершил коммуникацию / отказался от диалога',
+    rude_language: 'Недопустимая лексика',
+    ignored_questions: 'Игнорирование вопросов клиента',
+    poor_communication: 'Низкое качество коммуникации',
+    repeated_low_effort: 'Повторные некачественные ответы',
+    repeated_low_quality: 'Повторные некачественные/формальные ответы',
+    disengagement: 'Менеджер завершил коммуникацию / отказался от диалога',
+  };
+  if (labels[base]) return labels[base];
+  if (base === 'CRITICAL_EVASION' || base === 'critical_evasion') {
+    const topic = reason.split(':')[1] ?? '';
+    return topic ? `Критический вопрос проигнорирован (${topic})` : 'Критический вопрос проигнорирован';
+  }
+  return 'Тренировка досрочно завершена';
+}
+
+function staffScoreClass(score: number): 'sa-score-green' | 'sa-score-orange' | 'sa-score-red' {
+  if (score >= 76) return 'sa-score-green';
+  if (score >= 50) return 'sa-score-orange';
+  return 'sa-score-red';
+}
+
+function StaffScoreTrendChart(props: {
+  points: Array<{ date: string; avgScore: number; count: number }>;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const points = props.points;
+  if (points.length === 0) return null;
+
+  const W = 960;
+  const H = 168;
+  const pad = { top: 16, right: 20, bottom: 28, left: 36 };
+  const cw = W - pad.left - pad.right;
+  const ch = H - pad.top - pad.bottom;
+  const step = points.length <= 1 ? 0 : cw / (points.length - 1);
+  const xs = points.map((_, i) => pad.left + i * step);
+  const ys = points.map((p) => pad.top + ch - (Math.max(0, Math.min(100, p.avgScore)) / 100) * ch);
+  const pathD = points.map((_, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${ys[i]}`).join(' ');
+  const stroke = 'var(--tb-ink)';
+
+  return (
+    <div className="sa-chart-wrap sa-chart-wrap-full sa-staff-trend-chart">
+      <div className="sa-chart-plot">
+        <svg
+          className="sa-trend-chart-svg"
+          width="100%"
+          height={H}
+          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="xMidYMid meet"
+          onMouseLeave={() => setHoverIdx(null)}
+        >
+          <defs>
+            <linearGradient id="staffTrendFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={stroke} stopOpacity="0.14" />
+              <stop offset="100%" stopColor={stroke} stopOpacity="0.02" />
+            </linearGradient>
+          </defs>
+          {[0, 25, 50, 75, 100].map((v) => {
+            const y = pad.top + ch - (v / 100) * ch;
+            return (
+              <g key={v}>
+                <line x1={pad.left} y1={y} x2={pad.left + cw} y2={y} stroke="var(--sa-divider)" strokeWidth="1" strokeDasharray="4" />
+                <text x={pad.left - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--sa-text-secondary)">{v}</text>
+              </g>
+            );
+          })}
+          {points.map((p, i) => (
+            <text key={`${p.date}-${i}`} x={xs[i]} y={H - 6} textAnchor="middle" fontSize="10" fill="var(--sa-text-secondary)">
+              {p.date.slice(5)}
+            </text>
+          ))}
+          <path d={`${pathD} L ${xs[xs.length - 1]} ${pad.top + ch} L ${xs[0]} ${pad.top + ch} Z`} fill="url(#staffTrendFill)" />
+          <path d={pathD} fill="none" stroke={stroke} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+          {points.map((_, i) => (
+            <rect
+              key={`h-${i}`}
+              x={xs[i] - (step || 40) / 2}
+              y={pad.top}
+              width={step || 40}
+              height={ch}
+              fill="transparent"
+              onMouseEnter={() => setHoverIdx(i)}
+            />
+          ))}
+          {hoverIdx !== null && (
+            <line
+              x1={xs[hoverIdx]}
+              y1={pad.top}
+              x2={xs[hoverIdx]}
+              y2={pad.top + ch}
+              stroke="var(--sa-text-secondary)"
+              strokeWidth="1"
+              strokeDasharray="3"
+              opacity="0.4"
+            />
+          )}
+          {points.map((p, i) => (
+            <circle
+              key={`${p.date}-dot-${i}`}
+              cx={xs[i]}
+              cy={ys[i]}
+              r={hoverIdx === i ? 5.5 : 4}
+              fill={hoverIdx === i ? '#fff' : stroke}
+              stroke={stroke}
+              strokeWidth={hoverIdx === i ? 2.5 : 0}
+              style={{ transition: 'r .15s, fill .15s', cursor: 'pointer' }}
+            />
+          ))}
+        </svg>
+        {hoverIdx !== null && (() => {
+          const p = points[hoverIdx];
+          const leftPct = (xs[hoverIdx] / W) * 100;
+          const topPct = (ys[hoverIdx] / H) * 100;
+          const placeBelow = topPct < 28;
+          return (
+            <div
+              className={`sa-chart-hover-tooltip${placeBelow ? ' sa-chart-hover-tooltip-below' : ''}`}
+              style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+            >
+              <div className="sa-chart-hover-tooltip-row">Дата: {p.date}</div>
+              <div className="sa-chart-hover-tooltip-row is-strong">AI-рейтинг: {p.avgScore.toFixed(0)}</div>
+            </div>
+          );
+        })()}
+      </div>
+    </div>
+  );
+}
+
+function StaffProfileKpi(props: { label: string; value: string; hint?: string; valueClass?: string }) {
+  return (
+    <div className="sa-card sa-kpi-card sa-kpi-card-air sa-brutal-card sa-staff-kpi-card">
+      <div className="sa-kpi-card-top">
+        <div className="sa-kpi-card-heading">{props.label}</div>
+      </div>
+      <div className="sa-kpi-card-spacer" aria-hidden />
+      <div className="sa-kpi-card-bottom">
+        <div className={`sa-kpi-value sa-kpi-value-large ${props.valueClass ?? ''}`.trim()}>{props.value}</div>
+        {props.hint ? <div className="sa-kpi-desc">{props.hint}</div> : null}
+      </div>
+    </div>
+  );
+}
 
 /* ================================================================
    Profile page (statistics)
    ================================================================ */
 
 export function StaffProfileContent() {
-  const [attempts, setAttempts] = useState<Attempt[]>([]);
+  const [profile, setProfile] = useState<TrainerProfile | null>(null);
+  const [history, setHistory] = useState<TrainerSessionSummary[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    if (isDevHost) {
-      setAttempts(mockStaffTrainings);
-      setLoading(false);
-      return () => { cancelled = true; };
-    }
+    setError(null);
 
-    apiFetch(`${API_BASE}/api/admin/attempts?page=0&limit=1000`)
-      .then((res) => {
-        if (!res.ok) return {};
-        return res.text().then(t => t ? JSON.parse(t) : {});
+    Promise.all([fetchTrainerProfile(), fetchTrainerHistory()])
+      .then(([nextProfile, nextHistory]) => {
+        if (cancelled) return;
+        setProfile(nextProfile);
+        setHistory(nextHistory);
       })
-      .then((data) => {
-        if (!cancelled) {
-          const list = data?.attempts ?? [];
-          setAttempts(list.length ? list : (isDevHost ? mockStaffTrainings : []));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setAttempts(isDevHost ? mockStaffTrainings : []);
+      .catch((e: any) => {
+        if (cancelled) return;
+        setProfile(null);
+        setHistory([]);
+        setError(e?.message || 'Не удалось загрузить профиль.');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -123,125 +246,144 @@ export function StaffProfileContent() {
     return () => { cancelled = true; };
   }, []);
 
-  const stats = mockStaffStats;
-  const scoreColor = (s: number) => s >= 76 ? 'text-success-400' : s >= 50 ? 'text-warning-400' : 'text-danger-400';
+  const completedHistory = useMemo(
+    () => history.filter((item) => item.status === 'completed' || item.status === 'failed'),
+    [history],
+  );
+  const scoredHistory = useMemo(
+    () => completedHistory.filter((item) => item.score != null),
+    [completedHistory],
+  );
+  const stats = useMemo(() => {
+    const scores = scoredHistory.map((item) => Number(item.score));
+    const avgScore = profile?.avgScore ?? (scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : 0);
+    const fallbackTrend = [...scoredHistory]
+      .slice(0, 10)
+      .reverse()
+      .map((item) => ({
+        date: (item.completedAt || item.startedAt || '').slice(0, 10),
+        avgScore: Math.round(Number(item.score)),
+        count: 1,
+      }))
+      .filter((item) => item.date);
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const testsLast7d = profile?.testsLast7d ?? completedHistory.filter((item) => {
+      const stamp = Date.parse(item.completedAt || item.startedAt || '');
+      return Number.isFinite(stamp) && stamp >= weekAgo;
+    }).length;
+    const categoryScores = profile?.categoryScores ?? [
+      { name: 'Контакт', score: 0, comment: 'Нет данных из тренажёра.', hint: 'Нет данных по категории «Контакт»' },
+      { name: 'Диагностика', score: 0, comment: 'Нет данных из тренажёра.', hint: 'Нет данных по категории «Диагностика»' },
+      { name: 'Продукт', score: 0, comment: 'Нет данных из тренажёра.', hint: 'Нет данных по категории «Продукт»' },
+      { name: 'Закрытие', score: 0, comment: 'Нет данных из тренажёра.', hint: 'Нет данных по категории «Закрытие»' },
+      { name: 'Коммуникация', score: 0, comment: 'Нет данных из тренажёра.', hint: 'Нет данных по категории «Коммуникация»' },
+    ];
+    return {
+      avgScore,
+      testsLast7d,
+      sessions30d: profile?.sessions30d ?? 0,
+      sessionsTotal: profile?.sessionsTotal ?? completedHistory.length,
+      currentStreak: profile?.currentStreak ?? 0,
+      longestStreak: profile?.longestStreak ?? 0,
+      totalPoints: profile?.totalPoints ?? 0,
+      categoryScores,
+      scoreTrend: (profile?.scoreTrend && profile.scoreTrend.length > 0) ? profile.scoreTrend : fallbackTrend,
+    };
+  }, [completedHistory, profile, scoredHistory]);
+
+  const locationLabel = profile
+    ? [profile.branchName, profile.city].filter(Boolean).join(', ')
+    : null;
 
   return (
-    <div className="space-y-4">
-      {/* Profile header */}
-      <Card shadow="sm" className="admin-card-light">
-        <CardBody>
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-lg font-semibold">{mockStaffProfile.name}</div>
-              <div className="text-[12px] text-default-500">{mockStaffProfile.position} · Уровень: {mockStaffProfile.level}</div>
-            </div>
-            <div className="text-right">
-              <div className="text-[11px] text-default-500">Цель AI‑оценки</div>
-              <div className="text-2xl font-bold">{mockStaffProfile.targetScore}<span className="text-sm text-default-500">/100</span></div>
-            </div>
-          </div>
-        </CardBody>
-      </Card>
+    <div className="sa-staff-profile-root sa-page-enter">
+      {error && (
+        <div className="sa-staff-profile-error" role="alert">
+          {error}
+        </div>
+      )}
 
-      {/* KPI cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        {[
-          { label: 'Всего тестов', value: String(stats.totalTests), sub: null },
-          { label: 'Средний балл', value: stats.avgScore.toFixed(1), sub: null },
-          { label: 'Лучший балл', value: String(stats.bestScore), sub: null },
-          { label: '% прохождения', value: `${stats.passRate}%`, sub: null },
-        ].map((kpi) => (
-          <Card key={kpi.label} shadow="sm" className="admin-card-light">
-            <CardBody className="text-center py-3">
-              <div className="text-[11px] text-default-500 mb-1">{kpi.label}</div>
-              <div className="text-xl font-bold">{kpi.value}</div>
-            </CardBody>
-          </Card>
-        ))}
-      </div>
+      <header className="sa-staff-profile-header">
+        <div className="sa-staff-profile-intro">
+          <h1 className="sa-page-title sa-staff-profile-title">
+            {loading ? 'Загрузка…' : profile?.fullName ?? 'Профиль не найден'}
+          </h1>
+          <p className="sa-staff-profile-meta">
+            {profile
+              ? `${locationLabel ? `${locationLabel} · ` : ''}${profile.companyName}`
+              : 'Нет данных о сотруднике'}
+          </p>
+        </div>
+      </header>
 
-      {/* Strengths & Weaknesses */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <Card shadow="sm" className="admin-card-light">
-          <CardBody>
-            <div className="text-sm font-semibold mb-2">✅ Сильные стороны</div>
-            <div className="space-y-1">
-              {stats.strengths.map((s, i) => (
-                <div key={i} className="text-xs text-default-500 flex items-center gap-2">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                  {s}
-                </div>
-              ))}
-            </div>
-          </CardBody>
-        </Card>
-        <Card shadow="sm" className="admin-card-light">
-          <CardBody>
-            <div className="text-sm font-semibold mb-2">⚠️ Зоны роста</div>
-            <div className="space-y-1">
-              {stats.weaknesses.map((w, i) => (
-                <div key={i} className="text-xs text-default-500 flex items-center gap-2">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
-                  {w}
-                </div>
-              ))}
-            </div>
-          </CardBody>
-        </Card>
-      </div>
+      <section className="sa-section sa-staff-profile-section">
+        <h2 className="sa-section-title">Ключевые метрики</h2>
+        <div className="sa-kpi-grid sa-staff-kpi-grid">
+          <StaffProfileKpi
+            label="AI-рейтинг"
+            value={stats.avgScore ? stats.avgScore.toFixed(1) : '—'}
+            hint="По всем тренировкам"
+            valueClass={stats.avgScore ? staffScoreClass(stats.avgScore) : undefined}
+          />
+          <StaffProfileKpi
+            label="Стрик"
+            value={String(stats.currentStreak)}
+            hint={`Рекорд ${stats.longestStreak} дн.`}
+          />
+          <StaffProfileKpi
+            label="AI-рейтинг"
+            value={String(stats.totalPoints)}
+            hint="За всё время"
+          />
+          <StaffProfileKpi
+            label="Сессии"
+            value={String(stats.sessions30d)}
+            hint={`${stats.testsLast7d} за 7 дней`}
+          />
+        </div>
+      </section>
 
-      {/* Recent scores chart */}
-      <Card shadow="sm" className="admin-card-light">
-        <CardBody>
-          <div className="text-sm font-semibold mb-3">Динамика баллов (последние 10 тестов)</div>
-          <div className="flex items-end gap-2 h-24">
-            {stats.recentScores.map((s, i) => {
-              const pct = Math.max(10, s);
-              const color = s >= 76 ? 'bg-emerald-500' : s >= 50 ? 'bg-amber-500' : 'bg-rose-500';
-              return (
-                <div key={i} className="flex-1 flex flex-col items-center gap-1">
-                  <div className="text-[10px] text-default-500">{s}</div>
-                  <div className={`w-full rounded-t ${color}`} style={{ height: `${pct}%` }} />
-                </div>
-              );
-            })}
-          </div>
-        </CardBody>
-      </Card>
-
-      {/* Recent attempts */}
-      <Card shadow="sm" className="admin-card-light">
-        <CardBody>
-          <div className="text-sm font-semibold mb-3">Последние тренировки</div>
-          {loading ? (
-            <p className="text-xs text-default-500">Загрузка…</p>
-          ) : attempts.length === 0 ? (
-            <p className="text-xs text-default-500">Нет данных о тренировках.</p>
-          ) : (
-            <div className="space-y-2">
-              {attempts.slice(0, 5).map((a) => {
-                const score = a.totalScore;
-                const sc = score == null ? 'text-default-500' : scoreColor(score);
-                return (
-                  <div key={a.id} className="flex items-center justify-between rounded-xl admin-card-inner px-3 py-2">
-                    <div className="flex-1 min-w-0">
-                      <div className="text-xs font-medium truncate">{a.summary || 'Тренировка'}</div>
-                      <div className="text-[10px] text-default-500">
-                        {a.finishedAt ? new Date(a.finishedAt).toLocaleDateString('ru-RU') : '—'}
-                        {a.qualityTag && ` · ${a.qualityTag}`}
-                      </div>
+      <section className="sa-section sa-staff-profile-section">
+        <h2 className="sa-section-title">Навыки по категориям</h2>
+        <div className="sa-card sa-brutal-card sa-staff-skills-card">
+          <div className="sa-brutal-card-body">
+            {stats.categoryScores.every((item) => item.score === 0) && scoredHistory.length === 0 ? (
+              <p className="sa-staff-profile-empty">Появятся после первых оценённых тренировок.</p>
+            ) : (
+              <div className="sa-staff-skills-grid">
+                {stats.categoryScores.map((item) => (
+                  <div key={item.name} className="sa-staff-skill-card" title={item.hint}>
+                    <div className="sa-staff-skill-top">
+                      <strong>{item.name}</strong>
+                      <span className={ratingClass(item.score)}>{item.score}</span>
                     </div>
-                    <div className={`text-base font-bold ml-3 ${sc}`}>
-                      {score != null ? score.toFixed(0) : 'Н/Д'}
+                    <div className="sa-staff-skill-bar">
+                      <i
+                        style={{
+                          width: `${item.score <= 0 ? 5 : Math.max(item.score, 4)}%`,
+                          background: scoreBarColor(item.score),
+                        }}
+                      />
                     </div>
+                    <p className="sa-staff-skill-comment">{item.comment || item.hint}</p>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </CardBody>
-      </Card>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      <section className="sa-section sa-staff-profile-section">
+        <h2 className="sa-section-title">Динамика AI-рейтинга</h2>
+        {stats.scoreTrend.length === 0 ? (
+          <p className="sa-staff-profile-empty">Нет завершённых тренировок с оценкой.</p>
+        ) : (
+          <BrutalCard title="Последние 10 тестов" className="sa-staff-chart-card">
+            <StaffScoreTrendChart points={stats.scoreTrend} />
+          </BrutalCard>
+        )}
+      </section>
     </div>
   );
 }
@@ -472,7 +614,7 @@ function StaffTestScreen(props: { onBack: () => void; onSessionClosed?: (item: W
     setFinalResult(null);
     setMessages([{ id: 1, role: 'client', audioUrl: null, textFallback: '...' }]);
     try {
-      const res = await fetch(`${API_BASE}/api/training/web/start`, {
+      const res = await apiFetch(`${API_BASE}/api/training/web/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ strictness: 'medium', profile: 'normal', replyMode: 'text+voice', voice: 'male' }),

@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { SYSTEM_PERMISSION_TEMPLATES } from '../src/auth/permissions';
 import { seedCityDictionaryIfNeeded } from '../src/data/cityDictionary';
+import { seedCallReportProblemCatalog } from '../src/voice/problemCatalog';
 
 const prisma = new PrismaClient();
 
@@ -9,10 +10,13 @@ async function main() {
 
   const seededCities = await seedCityDictionaryIfNeeded(prisma);
   if (seededCities > 0) {
-    console.log(`Seeded city dictionary with ${seededCities} cities.`);
+    console.log(`Seeded city dictionary with ${seededCities} new cities.`);
   } else {
-    console.log('City dictionary already has data, skipping seed.');
+    console.log('City dictionary is already complete, skipping seed.');
   }
+
+  const syncedProblems = await seedCallReportProblemCatalog(prisma);
+  console.log(`Synced call report problem catalog with ${syncedProblems} items.`);
 
   await Promise.all(
     SYSTEM_PERMISSION_TEMPLATES.map((template) =>

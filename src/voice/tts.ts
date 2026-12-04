@@ -1,11 +1,17 @@
-import https from 'https';
 import { Input } from 'telegraf';
 import { config } from '../config';
 import { openai } from '../lib/openaiClient';
 import type { Context } from 'telegraf';
 import type { TtsVoice } from '../state/userPreferences';
+import { fetchElevenLabs, isElevenLabsProxyEnabled } from './elevenLabsHttp';
+import { normalizeRussianSpeechNumbers } from './speechFacts';
 
 const TTS_MAX_CHARS = 360;
+const ELEVENLABS_TTS_MODEL = 'eleven_v4_turbo';
+const ELEVENLABS_TTS_VOICE_SETTINGS = {
+  stability: 0.75,
+  similarity_boost: 0.75,
+};
 
 /** OpenAI voices: male = onyx, female = nova */
 const OPENAI_VOICE_MAP: Record<TtsVoice, string> = {
@@ -33,7 +39,8 @@ export function estimateTtsCostPerSession(): string {
   return `~$${cost.toFixed(3)} за сессию (${avgTurns} сообщений × ~${avgCharsPerTurn} симв.)`;
 }
 
-function buildTtsText(fullText: string): string {
+export function buildTtsText(fullText: string): string {
+  fullText = normalizeRussianSpeechNumbers(fullText);
   if (fullText.length <= TTS_MAX_CHARS) return fullText;
   const slice = fullText.slice(0, TTS_MAX_CHARS);
   const lastPunct = Math.max(slice.lastIndexOf('.'), slice.lastIndexOf('!'), slice.lastIndexOf('?'));
@@ -43,59 +50,79 @@ function buildTtsText(fullText: string): string {
   return slice + '…';
 }
 
-async function generateSpeechElevenLabs(text: string): Promise<Buffer> {
-  if (!config.elevenLabsApiKey || !config.elevenLabsVoiceId) {
+async function generateSpeechElevenLabs(text: string, voiceId = config.elevenLabsVoiceId): Promise<Buffer> {
+  const resolvedVoiceId = String(voiceId || '').trim();
+  if (!config.elevenLabsApiKey || !resolvedVoiceId) {
     throw new Error('ElevenLabs is not configured');
   }
 
+  const ttsText = buildTtsText(text);
   const body = JSON.stringify({
-    text: buildTtsText(text),
-    model_id: 'eleven_multilingual_v2',
+    text: ttsText,
+    model_id: ELEVENLABS_TTS_MODEL,
+    language_code: 'ru',
+    voice_settings: ELEVENLABS_TTS_VOICE_SETTINGS,
   });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), config.elevenLabsTtsTimeoutMs);
+  console.log(`[tts] ElevenLabs request chars=${ttsText.length} model=${ELEVENLABS_TTS_MODEL} timeout_ms=${config.elevenLabsTtsTimeoutMs} proxy=${isElevenLabsProxyEnabled()}`);
+  try {
+    const response = await fetchElevenLabs(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(resolvedVoiceId)}?output_format=opus_48000_128`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': config.elevenLabsApiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/opus',
+        },
+        body,
+        signal: controller.signal,
+        redirect: 'manual',
+      },
+    );
+    const audio = Buffer.from(await response.arrayBuffer());
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+    if (!response.ok) {
+      const location = response.headers.get('location');
+      const errorBody = audio.toString('utf8').slice(0, 300);
+      throw new Error(
+        `ElevenLabs TTS error: HTTP ${response.status} ${response.statusText}`
+        + `${location ? ` redirect=${location}` : ''}`
+        + `${errorBody ? ` - ${errorBody}` : ''}`,
+      );
+    }
+    if (!contentType.startsWith('audio/') && contentType !== 'application/octet-stream') {
+      throw new Error(
+        `ElevenLabs TTS returned non-audio content-type=${contentType || 'missing'} bytes=${audio.length}`,
+      );
+    }
+    if (!audio.length) throw new Error('ElevenLabs TTS returned an empty audio response');
+    console.log(`[tts] ElevenLabs response status=${response.status} content_type=${contentType || 'unknown'} bytes=${audio.length}`);
+    return audio;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
-  const options: https.RequestOptions = {
-    hostname: 'api.elevenlabs.io',
-    port: 443,
-    path: `/v1/text-to-speech/${encodeURIComponent(
-      config.elevenLabsVoiceId
-    )}?output_format=opus_48000_128`,
-    method: 'POST',
-    headers: {
-      'xi-api-key': config.elevenLabsApiKey,
-      'Content-Type': 'application/json',
-      Accept: 'audio/opus',
-      'Content-Length': Buffer.byteLength(body),
-    },
-  };
-
-  return await new Promise<Buffer>((resolve, reject) => {
-    const req = https.request(options, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
-      res.on('end', () => {
-        if (res.statusCode && res.statusCode >= 400) {
-          const errBody = Buffer.concat(chunks).toString('utf8');
-          return reject(
-            new Error(
-              `ElevenLabs TTS error: HTTP ${res.statusCode} ${res.statusMessage || ''} - ${errBody.slice(0, 300)}`
-            )
-          );
-        }
-        resolve(Buffer.concat(chunks));
-      });
-    });
-    req.on('error', reject);
-    req.write(body);
-    req.end();
-  });
+export async function generateSpeechElevenLabsVoice(text: string, voiceId: string): Promise<Buffer> {
+  const trimmed = text.trim();
+  if (!trimmed) return Buffer.alloc(0);
+  return generateSpeechElevenLabs(trimmed, voiceId);
 }
 
 /** OpenAI opus = OGG/Opus, suitable for Telegram sendVoice (voice message). */
 export async function generateSpeechOpenAI(text: string, voice: TtsVoice = 'male'): Promise<Buffer> {
+  return generateSpeechOpenAIVoice(text, OPENAI_VOICE_MAP[voice]);
+}
+
+export async function generateSpeechOpenAIVoice(text: string, voiceId: string): Promise<Buffer> {
+  const trimmed = text.trim();
+  if (!trimmed) return Buffer.alloc(0);
   const response = await openai.audio.speech.create({
-    model: 'tts-1',
-    voice: OPENAI_VOICE_MAP[voice] as any,
-    input: buildTtsText(text),
+    model: config.openaiTtsModel,
+    voice: voiceId as any,
+    input: buildTtsText(trimmed),
     response_format: 'opus',
   });
   const blob = await (response as any).blob();
@@ -103,8 +130,22 @@ export async function generateSpeechOpenAI(text: string, voice: TtsVoice = 'male
   return Buffer.from(arrayBuffer);
 }
 
-// Backward‑compatible alias for non‑Telegram callers (e.g. web тренажёр)
-export const generateSpeechBuffer = generateSpeechOpenAI;
+// Backward-compatible helper for non-Telegram callers (e.g. web trainer).
+export async function generateSpeechBuffer(text: string, voice: TtsVoice = 'male'): Promise<Buffer> {
+  const trimmed = text.trim();
+  if (!trimmed) return Buffer.alloc(0);
+
+  if (useOpenAITts()) {
+    return generateSpeechOpenAI(trimmed, voice);
+  }
+
+  try {
+    return await generateSpeechElevenLabs(trimmed);
+  } catch (elErr) {
+    console.warn('[tts] ElevenLabs failed, falling back to OpenAI TTS:', elErr instanceof Error ? elErr.message : elErr);
+    return generateSpeechOpenAI(trimmed, voice);
+  }
+}
 
 export interface SendVoiceOptions {
   voice?: TtsVoice;
@@ -146,13 +187,8 @@ export async function sendClientVoiceIfEnabled(
     try {
       await tryElevenLabs();
     } catch (elErr) {
-      const msg = elErr instanceof Error ? elErr.message : String(elErr);
-      if (msg.includes('401') || msg.includes('402') || msg.includes('403') || msg.includes('Payment Required') || msg.includes('Unauthorized')) {
-        console.warn('[tts] ElevenLabs failed, falling back to OpenAI TTS');
-        await tryOpenAI();
-      } else {
-        throw elErr;
-      }
+      console.warn('[tts] ElevenLabs failed, falling back to OpenAI TTS:', elErr instanceof Error ? elErr.message : elErr);
+      await tryOpenAI();
     }
   } catch (err) {
     console.error('[tts] Failed to send voice:', err);

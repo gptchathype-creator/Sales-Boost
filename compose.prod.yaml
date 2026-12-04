@@ -1,0 +1,80 @@
+name: salesboost
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+      args:
+        SENTRY_FRONTEND_DSN: ${SENTRY_FRONTEND_DSN:-}
+        SENTRY_ORG: ${SENTRY_ORG:-}
+        SENTRY_FRONTEND_PROJECT: ${SENTRY_FRONTEND_PROJECT:-}
+        SENTRY_RELEASE: ${IMAGE_TAG:-latest}
+        SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+        SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+        SENTRY_UPLOAD_SOURCEMAPS: ${SENTRY_UPLOAD_SOURCEMAPS:-false}
+      secrets:
+        - sentry_auth_token
+    image: salesboost:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # Keep recoverable voice-processing files outside the container layer.
+      TMPDIR: /app/tmp
+      CALL_RECORDINGS_DIR: /app/storage/recordings
+      SUPPORT_ATTACHMENTS_DIR: /app/storage/support-attachments
+      ALLOW_DEV_ADMIN: "false"
+      SENTRY_RELEASE: ${IMAGE_TAG:-latest}
+      # Build-only credential must never remain available to the application.
+      SENTRY_AUTH_TOKEN: ""
+    ports:
+      # Publish strictly on the host loopback interface. External traffic must
+      # reach the application through the host's HTTPS reverse proxy.
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+    volumes:
+      # DATABASE_URL from .env must point inside this persistent directory,
+      # for example: file:/data/salesboost.db
+      - salesboost_sqlite:/data
+      - salesboost_audio_tmp:/app/tmp
+      - salesboost_recordings:/app/storage/recordings
+      - salesboost_support_attachments:/app/storage/support-attachments
+      - salesboost_voice_realtime:/app/storage/voice-realtime
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=1770
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    stop_grace_period: 30s
+
+volumes:
+  salesboost_sqlite:
+    name: salesboost_sqlite
+  salesboost_audio_tmp:
+    name: salesboost_audio_tmp
+  salesboost_recordings:
+    name: salesboost_recordings
+  salesboost_support_attachments:
+    name: salesboost_support_attachments
+  salesboost_voice_realtime:
+    name: salesboost_voice_realtime
+
+secrets:
+  sentry_auth_token:
+    environment: SENTRY_AUTH_TOKEN

@@ -1,118 +1,80 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import type { AdminRole, AdminTab } from '../../../entities/session/model/types';
-import { getDefaultTab } from '../../../shared/routing/adminRoutes';
+import { getDefaultTab, isTabAllowedForRole } from '../../../shared/routing/adminRoutes';
+import { useDevMode } from '../../../entities/session/model/useDevMode';
+import { LetsIcon } from '../../../shared/ui/icons/LetsIcon';
+import { SalsaLogo } from '../../../shared/ui/logo/SalsaLogo';
+import { DevModeSwitch } from './DevModeSwitch';
 
 export type { AdminRole };
 
 const SIDEBAR_WIDTH = 260;
+const NAV_ICON_SIZE = 23;
 
 const ROLE_LABELS: Record<AdminRole, string> = {
   super: 'Суперадмин',
-  company: 'Руководитель холдинга',
-  dealer: 'Руководитель автосалона',
+  company: 'Руководитель компании',
+  dealer: 'Руководитель точки',
   staff: 'Менеджер',
 };
 
-type NavItem = { id: AdminTab; label: string; icon: React.ReactNode };
+function getProfileInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ''}${parts[1][0] ?? ''}`.toUpperCase();
+}
 
-const SUPER_NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Дашборд', icon: <DashboardIcon /> },
-  { id: 'holdings', label: 'Холдинги', icon: <CompaniesIcon /> },
-  { id: 'companies', label: 'Автосалоны', icon: <CompaniesIcon /> },
-  { id: 'typesNumbers', label: 'Типы номеров', icon: <PhoneIcon /> },
-  { id: 'users', label: 'Пользователи', icon: <DealersIcon /> },
-  { id: 'audits', label: 'Проверки', icon: <AuditsIcon /> },
-  { id: 'analytics', label: 'Аналитика', icon: <AnalyticsIcon /> },
+type NavItem = { id: AdminTab; label: string; icon: string };
+type NavEntry = NavItem | { type: 'separator' };
+
+const SUPER_NAV_MAIN: NavItem[] = [
+  { id: 'dashboard', label: 'Дашборд', icon: 'chart' },
+  { id: 'analytics', label: 'Аналитика', icon: 'pie-chart' },
+  { id: 'holdings', label: 'Компании', icon: 'shop' },
+  { id: 'companies', label: 'Точки', icon: 'pin' },
+  { id: 'users', label: 'Сотрудники', icon: 'user' },
+  { id: 'audits', label: 'Проверки', icon: 'check-ring' },
 ];
 
-const COMPANY_NAV: NavItem[] = SUPER_NAV.filter((item) => item.id !== 'holdings' && item.id !== 'typesNumbers');
+const SUPER_NAV_SECONDARY: NavItem[] = [
+  { id: 'imports', label: 'Данные', icon: 'database' },
+  { id: 'checklists', label: 'Чек-листы', icon: 'check-ring' },
+  { id: 'dealershipDirections', label: 'Направления точек', icon: 'filter' },
+  { id: 'typesNumbers', label: 'Типы номеров', icon: 'phone' },
+  { id: 'callSettings', label: 'Настройки обзвона', icon: 'setting-alt-line' },
+];
+
+function buildNav(main: NavItem[], secondary: NavItem[]): NavEntry[] {
+  return [...main, { type: 'separator' }, ...secondary];
+}
+
+const SUPER_NAV: NavEntry[] = [
+  ...buildNav(SUPER_NAV_MAIN, SUPER_NAV_SECONDARY),
+  { type: 'separator' },
+  { id: 'billing', label: 'Биллинг', icon: 'wallet' },
+  { id: 'internalAnalytics', label: 'Внутренняя аналитика', icon: 'chart' },
+  { id: 'testing', label: 'Тестирование', icon: 'flask-light' },
+  { id: 'dictionaries', label: 'Справочники', icon: 'book-open' },
+];
+
+const COMPANY_NAV: NavEntry[] = [
+  ...buildNav(
+    SUPER_NAV_MAIN.filter((item) => item.id !== 'holdings'),
+    SUPER_NAV_SECONDARY.filter((item) => item.id !== 'typesNumbers'),
+  ),
+];
 
 const DEALER_NAV: NavItem[] = [
-  { id: 'dealer-companies', label: 'Автосалон', icon: <CompaniesIcon /> },
-  { id: 'dealer-calls', label: 'Звонки', icon: <PhoneIcon /> },
-  { id: 'dealer-employees', label: 'Сотрудники', icon: <DealersIcon /> },
-  { id: 'dealer-team', label: 'Команда', icon: <AnalyticsIcon /> },
+  { id: 'dealer-companies', label: 'Дашборд', icon: 'chart' },
+  { id: 'audits', label: 'Проверки', icon: 'check-ring' },
+  { id: 'users', label: 'Сотрудники', icon: 'user' },
 ];
-
-function TrainerIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M12 2a3 3 0 00-3 3v6a3 3 0 106 0V5a3 3 0 00-3-3z" />
-      <path d="M19 10a1 1 0 10-2 0 5 5 0 01-10 0 1 1 0 10-2 0 7 7 0 005 6.71V20H8a1 1 0 100 2h8a1 1 0 100-2h-3v-3.29A7 7 0 0019 10z" />
-    </svg>
-  );
-}
 
 const STAFF_NAV: NavItem[] = [
-  { id: 'staff-profile', label: 'Профиль', icon: <ProfileIcon /> },
-  { id: 'staff-trainer', label: 'Тренажёр', icon: <TrainerIcon /> },
+  { id: 'staff-profile', label: 'Профиль', icon: 'user' },
+  { id: 'staff-trainer', label: 'Тренажёр', icon: 'mic' },
 ];
-
-function DashboardIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <rect x="3" y="3" width="7" height="9" rx="1" />
-      <rect x="14" y="3" width="7" height="5" rx="1" />
-      <rect x="14" y="12" width="7" height="9" rx="1" />
-      <rect x="3" y="16" width="7" height="5" rx="1" />
-    </svg>
-  );
-}
-function CompaniesIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M20 7H4a2 2 0 00-2 2v10a2 2 0 002 2h16a2 2 0 002-2V9a2 2 0 00-2-2z" />
-      <path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16" />
-    </svg>
-  );
-}
-function DealersIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" />
-    </svg>
-  );
-}
-function AuditsIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
-      <path d="M14 2v6h6M16 13H8M16 17H8M10 9H8" />
-    </svg>
-  );
-}
-function AnalyticsIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M18 20V10M12 20V4M6 20v-6" />
-    </svg>
-  );
-}
-function PhoneIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 01-6-6 19.79 19.79 0 01-3.07-8.67A2 2 0 014.11 2h3a2 2 0 012 1.72 12.84 12.84 0 00.7 2.81 2 2 0 01-.45 2.11L8.09 9.91a16 16 0 006 6l1.27-1.27a2 2 0 012.11-.45 12.84 12.84 0 002.81.7A2 2 0 0122 16.92z" />
-    </svg>
-  );
-}
-function SettingsIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83 0 2 2 0 010-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 010-2.83 2 2 0 012.83 0l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 0 2 2 0 010 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z" />
-    </svg>
-  );
-}
-function ProfileIcon() {
-  return (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-      <path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2" />
-      <circle cx="12" cy="7" r="4" />
-    </svg>
-  );
-}
 
 type Props = {
   activeTab: AdminTab;
@@ -123,10 +85,26 @@ type Props = {
   hasActiveBatch?: boolean;
   onLogout: () => void;
   allowedRoles: AdminRole[];
+  canViewUnassignedCalls?: boolean;
+  className?: string;
+  isDrawer?: boolean;
 };
 
-export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange, hasActiveBatch = false, onLogout, allowedRoles }: Props) {
+export function AdminSidebar({
+  activeTab,
+  onTab,
+  role,
+  profileName,
+  onRoleChange,
+  hasActiveBatch = false,
+  onLogout,
+  allowedRoles,
+  canViewUnassignedCalls = false,
+  className,
+  isDrawer = false,
+}: Props) {
   const [profileOpen, setProfileOpen] = useState(false);
+  const { devMode } = useDevMode(role);
   const profileRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -141,63 +119,72 @@ export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange
   }, [profileOpen]);
 
   const navItems = useMemo(() => {
-    if (role === 'dealer') return DEALER_NAV;
-    if (role === 'staff') return STAFF_NAV;
-    if (role === 'company') return COMPANY_NAV;
-    return SUPER_NAV;
-  }, [role]);
+    const base = role === 'dealer' ? DEALER_NAV : role === 'staff' ? STAFF_NAV : role === 'company' ? COMPANY_NAV
+      : SUPER_NAV.filter((item) => 'type' in item || isTabAllowedForRole(item.id, role, devMode));
+    return canViewUnassignedCalls
+      ? [...base, { id: 'unassigned-calls' as AdminTab, label: 'Нераспределённые звонки', icon: 'phone' }]
+      : base;
+  }, [role, devMode, canViewUnassignedCalls]);
+
+  const profileInitials = useMemo(() => getProfileInitials(profileName), [profileName]);
 
   return (
     <aside
-      className="super-admin-sidebar"
+      className={['super-admin-sidebar', className].filter(Boolean).join(' ')}
       style={{
         position: 'fixed',
         left: 0,
         top: 0,
         bottom: 0,
-        zIndex: 40,
+        zIndex: isDrawer ? 1 : 40,
         overflowY: 'auto',
         padding: '24px 16px',
         display: 'flex',
         flexDirection: 'column',
+        ...(isDrawer
+          ? {
+              background: '#F2F2F2',
+              boxShadow: '8px 0 32px rgba(22, 22, 19, 0.14)',
+            }
+          : null),
       }}
     >
-      <div style={{ marginBottom: 24 }}>
-        <h2 style={{ margin: '0 0 4px', fontSize: 18, fontWeight: 600, color: 'var(--sa-text)' }}>
-          Sales Boost
-        </h2>
-        <p style={{ margin: 0, fontSize: 12, color: 'var(--sa-text-secondary)' }}>
-          {ROLE_LABELS[role]}
-        </p>
+      <div className="sa-sidebar-brand-wrap" style={{ marginBottom: 24 }}>
+        <SalsaLogo className="sa-sidebar-brand-logo" />
       </div>
 
       <nav style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
-        {navItems.map((item) => (
+        {navItems.map((item, index) => {
+          if ('type' in item && item.type === 'separator') {
+            return <div key={`sep-${index}`} className="sa-sidebar-nav-separator" aria-hidden />;
+          }
+          const navItem = item as NavItem;
+          return (
           <button
-            key={item.id}
+            key={navItem.id}
             type="button"
-            className={`nav-item ${activeTab === item.id ? 'active' : ''}`}
-            onClick={() => onTab(item.id)}
+            className={`nav-item ${activeTab === navItem.id ? 'active' : ''}`}
+            onClick={() => onTab(navItem.id)}
             style={{
               display: 'flex',
               alignItems: 'center',
               gap: 12,
               width: '100%',
               border: 'none',
-              background: 'transparent',
               cursor: 'pointer',
               textAlign: 'left',
             }}
           >
-            <span style={{ flexShrink: 0, opacity: activeTab === item.id ? 1 : 0.7 }}>
-              {item.icon}
+            <span className={`sa-sidebar-nav-icon ${activeTab === navItem.id ? 'sa-sidebar-nav-icon-active' : ''}`}>
+              <LetsIcon name={navItem.icon} size={NAV_ICON_SIZE} strokeWidth={1.5} />
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              {item.label}
-              {item.id === 'audits' && hasActiveBatch && <span className="sa-batch-tray-dot" />}
+              {navItem.label}
+              {navItem.id === 'audits' && hasActiveBatch && <span className="sa-batch-tray-dot" />}
             </span>
           </button>
-        ))}
+          );
+        })}
       </nav>
 
       <div className="sa-sidebar-profile" ref={profileRef} style={{ position: 'relative' }}>
@@ -208,7 +195,7 @@ export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange
               className={`sa-sidebar-profile-menu-item ${activeTab === 'settings' ? 'active' : ''}`}
               onClick={() => { onTab('settings'); setProfileOpen(false); }}
             >
-              <SettingsIcon />
+              <LetsIcon name="setting-alt-line" size={18} strokeWidth={1.5} />
               <span>Настройки</span>
             </button>
 
@@ -231,6 +218,8 @@ export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange
               ))}
             </div>
 
+            <DevModeSwitch role={role} />
+
             <button
               type="button"
               className="sa-sidebar-profile-menu-item"
@@ -239,7 +228,7 @@ export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange
                 setProfileOpen(false);
               }}
             >
-              <span>⇠</span>
+              <LetsIcon name="sign-out" size={18} strokeWidth={1.5} />
               <span>Выйти</span>
             </button>
           </div>
@@ -250,14 +239,19 @@ export function AdminSidebar({ activeTab, onTab, role, profileName, onRoleChange
           className="sa-sidebar-profile-btn"
           onClick={() => setProfileOpen(!profileOpen)}
         >
-          <div className="sa-sidebar-avatar">
-            <ProfileIcon />
+          <div className="sa-sidebar-avatar" aria-hidden>
+            <span className="sa-sidebar-avatar-initials">{profileInitials}</span>
           </div>
           <div className="sa-sidebar-profile-info">
             <div className="sa-sidebar-profile-name">{profileName}</div>
             <div className="sa-sidebar-profile-role">{ROLE_LABELS[role]}</div>
           </div>
-          <span className="sa-sidebar-profile-chevron">{profileOpen ? '▲' : '▼'}</span>
+          <span
+            className="sa-sidebar-profile-chevron"
+            style={{ display: 'inline-flex', transform: profileOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.16s ease' }}
+          >
+            <LetsIcon name="expand-down" size={14} strokeWidth={1.5} />
+          </span>
         </button>
       </div>
     </aside>

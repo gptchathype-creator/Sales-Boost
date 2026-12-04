@@ -29,6 +29,18 @@ type CallSummary = {
   outcome: string | null;
   totalScore: number | null;
   hasEvaluation: boolean;
+  source?: string | null;
+  dealershipId?: string | null;
+  dealershipName?: string | null;
+  planId?: string | null;
+  planName?: string | null;
+};
+
+type CallFilters = {
+  source: 'all' | 'scheduled' | 'manual';
+  status: 'all' | 'good' | 'medium' | 'bad' | 'no_answer' | 'broken';
+  dealershipId: string;
+  planId: string;
 };
 
 type CallDetail = CallInsightDetail;
@@ -433,7 +445,7 @@ function EmployeesTab(props: {
                         <div key={step.order} className="rounded-md admin-card-inner p-2 text-xs space-y-1">
                           <div className="flex justify-between items-center">
                             <span className="font-semibold">Шаг {step.order}</span>
-                            {step.score != null && <span className="text-[11px] text-default-500">Балл: {step.score.toFixed(1)}</span>}
+                            {step.score != null && <span className="text-[11px] text-default-500">AI-рейтинг: {step.score.toFixed(1)}</span>}
                           </div>
                           <div><span className="font-semibold">Клиент:</span> <span className="text-default-500">{step.customerMessage}</span></div>
                           <div><span className="font-semibold">Менеджер:</span> <span className="text-default-500">{step.answer}</span></div>
@@ -514,6 +526,9 @@ function CallsTab(props: {
   onSelectCall: (id: number) => void;
   callViewMode: 'list' | 'call';
   onCallCardPageBack: () => void;
+  filters: CallFilters;
+  onFiltersChange: (filters: CallFilters) => void;
+  onRefreshCalls: () => void;
 }) {
   const {
     loading,
@@ -531,6 +546,9 @@ function CallsTab(props: {
     onSelectCall,
     callViewMode,
     onCallCardPageBack,
+    filters,
+    onFiltersChange,
+    onRefreshCalls,
   } = props;
 
   const [savedNumbers, setSavedNumbers] = useState<string[]>([]);
@@ -563,6 +581,23 @@ function CallsTab(props: {
 
   const handleSelectCall = (id: number) => {
     onSelectCall(id);
+  };
+  const dealershipOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const call of calls) {
+      if (call.dealershipId) map.set(call.dealershipId, call.dealershipName || call.dealershipId);
+    }
+    return [...map.entries()].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  }, [calls]);
+  const planOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const call of calls) {
+      if (call.planId) map.set(call.planId, call.planName || call.planId);
+    }
+    return [...map.entries()].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  }, [calls]);
+  const setFilter = <K extends keyof CallFilters>(key: K, value: CallFilters[K]) => {
+    onFiltersChange({ ...filters, [key]: value });
   };
 
   if (callViewMode === 'call' && selectedCallId != null) {
@@ -660,6 +695,49 @@ function CallsTab(props: {
         <p className="text-[11px] text-default-500 mb-2">
           По одному номеру может быть несколько карточек (история звонков).
         </p>
+        <Card shadow="sm" className="admin-card-light mb-3">
+          <CardBody>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+              <label className="space-y-1">
+                <span className="text-default-500">Источник</span>
+                <select className="sa-select w-full" value={filters.source} onChange={(event) => setFilter('source', event.target.value as CallFilters['source'])}>
+                  <option value="all">Все</option>
+                  <option value="scheduled">По расписанию</option>
+                  <option value="manual">Ручные</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-default-500">Статус</span>
+                <select className="sa-select w-full" value={filters.status} onChange={(event) => setFilter('status', event.target.value as CallFilters['status'])}>
+                  <option value="all">Все</option>
+                  <option value="good">Хорошо</option>
+                  <option value="medium">Средне</option>
+                  <option value="bad">Плохо</option>
+                  <option value="no_answer">Нет ответа</option>
+                  <option value="broken">Обрыв / сбой</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-default-500">Точка</span>
+                <select className="sa-select w-full" value={filters.dealershipId} onChange={(event) => setFilter('dealershipId', event.target.value)}>
+                  <option value="">Все</option>
+                  {dealershipOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-default-500">План</span>
+                <select className="sa-select w-full" value={filters.planId} onChange={(event) => setFilter('planId', event.target.value)}>
+                  <option value="">Все</option>
+                  {planOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="mt-3 flex gap-2">
+              <Button size="sm" variant="flat" onPress={onRefreshCalls}>Применить</Button>
+              <Button size="sm" variant="light" onPress={() => onFiltersChange({ source: 'all', status: 'all', dealershipId: '', planId: '' })}>Сбросить</Button>
+            </div>
+          </CardBody>
+        </Card>
         {loading ? (
           <Card shadow="sm">
             <CardBody className="text-sm text-default-500">Загрузка звонков…</CardBody>
@@ -714,6 +792,13 @@ function CallsTab(props: {
                     <div className="text-[11px] text-default-500">
                       Исход: {c.outcome ?? (inProgress ? 'Идёт звонок…' : '—')} · Длительность: {duration}
                     </div>
+                    {(c.dealershipName || c.planName || c.source) && (
+                      <div className="text-[11px] text-default-500 mt-1">
+                        {c.source === 'scheduled' ? 'По расписанию' : c.source === 'manual' ? 'Ручной' : c.source || 'Источник —'}
+                        {c.dealershipName ? ` · ${c.dealershipName}` : ''}
+                        {c.planName ? ` · ${c.planName}` : ''}
+                      </div>
+                    )}
                   </CardBody>
                 </Card>
               );
@@ -766,7 +851,7 @@ function TeamTab(props: { loading: boolean; error: string | null; summary: TeamS
               <div className="text-3xl font-bold">{totalAttempts}</div>
             </div>
             <div className="text-right">
-              <div className="text-xs text-default-500 mb-1">⭐ AI‑рейтинг салона</div>
+              <div className="text-xs text-default-500 mb-1">⭐ AI‑рейтинг точки</div>
               <div className="text-3xl font-semibold">{avgScore.toFixed(1)}/100</div>
             </div>
           </div>
@@ -931,14 +1016,14 @@ function DealerCompaniesTab() {
       try {
         const res = await apiFetch(`${API_BASE}/api/admin/dealerships`);
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error || 'Не удалось загрузить автосалоны.');
+        if (!res.ok) throw new Error(data?.error || 'Не удалось загрузить точки.');
         if (!cancelled) {
           setItems(Array.isArray(data.items) ? data.items as ScopedDealership[] : []);
         }
       } catch (loadError) {
         if (!cancelled) {
           setItems([]);
-          setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить автосалоны.');
+          setError(loadError instanceof Error ? loadError.message : 'Не удалось загрузить точки.');
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -954,9 +1039,9 @@ function DealerCompaniesTab() {
     <div className="space-y-3">
       <Card shadow="sm" className="admin-card-light">
         <CardBody>
-          <div className="text-sm font-semibold mb-1">Автосалон</div>
+          <div className="text-sm font-semibold mb-1">Точка</div>
           <p className="text-xs text-default-500 mb-3">
-            Реальные данные по доступным автосалонам из org-структуры.
+            Реальные данные по доступным точкам из org-структуры.
           </p>
           {loading && <div className="text-xs text-default-500">Загрузка...</div>}
           {error && <div className="text-xs text-danger">{error}</div>}
@@ -969,7 +1054,7 @@ function DealerCompaniesTab() {
                 <div className="min-w-0">
                   <div className="font-semibold truncate">{d.name}</div>
                   <div className="text-[11px] text-default-500">
-                    Город: {d.city || '—'} · Холдинг: {d.holdingName || 'Без холдинга'} · Менеджеров: {d.managersCount}
+                    Город: {d.city || '—'} · Компания: {d.holdingName || 'Без компании'} · Менеджеров: {d.managersCount}
                   </div>
                   <div className="text-[11px] text-default-500">
                     {d.address || 'Адрес не указан'}
@@ -982,7 +1067,7 @@ function DealerCompaniesTab() {
               </div>
             ))}
             {!loading && !error && items.length === 0 && (
-              <div className="text-xs text-default-500">Нет доступных автосалонов.</div>
+              <div className="text-xs text-default-500">Нет доступных точек.</div>
             )}
           </div>
         </CardBody>
@@ -1013,6 +1098,7 @@ export function DealerContent(props: { summary: any; voice: any; loadingSummary:
   const [calls, setCalls] = useState<CallSummary[]>([]);
   const [callsLoading, setCallsLoading] = useState(false);
   const [callsError, setCallsError] = useState<string | null>(null);
+  const [callFilters, setCallFilters] = useState<CallFilters>({ source: 'all', status: 'all', dealershipId: '', planId: '' });
   const [selectedCallId, setSelectedCallId] = useState<number | null>(null);
   const [callDetail, setCallDetail] = useState<CallDetail | null>(null);
   const [callDetailLoading, setCallDetailLoading] = useState(false);
@@ -1066,7 +1152,12 @@ export function DealerContent(props: { summary: any; voice: any; loadingSummary:
     setCallsLoading(true);
     setCallsError(null);
     try {
-      const data = await safeFetchJson(`${API_BASE}/api/admin/call-history?limit=50`);
+      const query = new URLSearchParams({ limit: '50' });
+      if (callFilters.source !== 'all') query.set('source', callFilters.source);
+      if (callFilters.status !== 'all') query.set('status', callFilters.status);
+      if (callFilters.dealershipId) query.set('dealershipId', callFilters.dealershipId);
+      if (callFilters.planId) query.set('planId', callFilters.planId);
+      const data = await safeFetchJson(`${API_BASE}/api/admin/call-history?${query.toString()}`);
       setCalls(data?.calls ?? []);
     } catch {
       setCalls([]);
@@ -1195,6 +1286,9 @@ export function DealerContent(props: { summary: any; voice: any; loadingSummary:
           onSelectCall={(id) => { loadCallDetail(id); setDealerCardView('call'); }}
           callViewMode={dealerCardView as 'list' | 'call'}
           onCallCardPageBack={() => setDealerCardView('list')}
+          filters={callFilters}
+          onFiltersChange={setCallFilters}
+          onRefreshCalls={loadCalls}
         />
       )}
       {activeTab === 'dealer-employees' && (

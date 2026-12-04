@@ -20,6 +20,7 @@ export interface DealershipRow {
   aiRating: number;
   answerRate: number | null;
   avgAnswerTimeSec: number | null;
+  avgCallDurationSec?: number | null;
   auditsCount: number;
   employeesCount: number;
   deltaRating: number | null;
@@ -28,6 +29,7 @@ export interface DealershipRow {
 
 export interface EmployeeRow {
   id: string;
+  accountId?: string | null;
   name: string;
   aiRating: number;
   auditsCount: number;
@@ -38,9 +40,10 @@ export interface EmployeeRow {
 export interface DealershipAudit {
   id: string;
   date: string;
-  type: 'training' | 'call';
+  type: 'training' | 'trainer' | 'call';
   employeeName: string;
   score: number;
+  verdict?: string;
 }
 
 export interface DealershipDetail extends DealershipRow {
@@ -384,6 +387,7 @@ export const COMM_BADGE_CLASS: Record<CommunicationFlag, string> = {
 
 export interface EmployeeFullRow {
   id: string;
+  accountId?: string | null;
   fullName: string;
   dealershipId: string;
   dealershipName: string;
@@ -400,9 +404,10 @@ export interface EmployeeFullRow {
 export interface EmployeeAuditRecord {
   id: string;
   date: string;
-  type: 'training' | 'call';
+  type: 'training' | 'trainer' | 'call';
   score: number;
   verdict: string;
+  outcome?: 'completed' | 'no_answer' | 'busy' | 'failed' | 'disconnected' | string | null;
 }
 
 export interface EmployeeDetailData extends EmployeeFullRow {
@@ -702,7 +707,7 @@ const CLIENT_LINES = [
   'А можно тест-драйв?',
   'Какая гарантия?',
   'У конкурентов дешевле.',
-  'Мне предложили скидку в другом салоне.',
+  'Мне предложили скидку в другой точке.',
   'А доп. оборудование входит в цену?',
   'Когда будет поставка?',
   'Можно забронировать?',

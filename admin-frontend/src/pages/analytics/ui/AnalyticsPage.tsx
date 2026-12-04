@@ -1,301 +1,516 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { PlatformSummary } from '../../../shared/model/adminPanel';
-import type { TimeSeriesPoint } from '../../../shared/api/adminPanel';
-import { ratingClass, exportPageToPdf } from '../../../shared/lib/admin-panel/utils';
-import {
-  computeAnalyticsSummary,
-  type KeyInsight,
-  type ActionItem,
-  type SectionInsight,
-  type Priority,
-} from '../../../shared/lib/admin-panel/analyticsEngine';
+import { fetchAnalyticsOverview, fetchHoldings, type AnalyticsOverview, type HoldingItem } from '../../../shared/api/adminPanel';
+import { deltaDisplay, ratingClass, scoreBarColor } from '../../../shared/lib/admin-panel/utils';
+import { useGlobalHoldingFilter } from '../../../shared/lib/global-holding-filter/useGlobalHoldingFilter';
+import { HoldingSelectPicker } from '../../../shared/ui/filter-picker/HoldingSelectPicker';
+import { BrutalCard } from '../../../shared/ui/brutal-card';
 
 type AnalyticsProps = {
   summary: PlatformSummary | null;
-  timeSeries?: TimeSeriesPoint[];
   loading?: boolean;
-  onDrill?: (type: 'employees' | 'dealership' | 'audits', filter?: string) => void;
+  onDrill?: (type: 'employees' | 'dealership' | 'audits' | 'holding', filter?: string) => void;
 };
 
-/* ────────────────────── Small reusable sub-components ────────────────────── */
-
-const IMPACT_ICON: Record<KeyInsight['impact'], { icon: string; cls: string }> = {
-  high: { icon: '🔴', cls: 'sa-impact-high' },
-  medium: { icon: '🟡', cls: 'sa-impact-medium' },
-  low: { icon: '🟢', cls: 'sa-impact-low' },
+const EMPTY_ANALYTICS: AnalyticsOverview = {
+  aiSummary: {
+    summary: 'Пока нет привязанных звонков для устойчивой аналитики.',
+    recommendations: ['Запустите плановый обзвон или привяжите существующие звонки к салонам.'],
+    source: 'fallback',
+  },
+  keyInsights: [],
+  actions: [],
+  errorsInsight: { fact: 'Нет привязанных звонков', interpretation: 'Аналитика появится после плановых или размеченных звонков', action: '', stable: true },
+  commInsight: { fact: 'Нет данных по коммуникации', interpretation: 'Нет оценённых привязанных звонков', action: '', stable: true },
+  scriptInsight: { fact: 'Нет измерений', interpretation: 'Нет оценённых привязанных звонков', action: '', stable: true },
+  trendInsight: { fact: 'Нет динамики', interpretation: 'Нет привязанных звонков по точкам', action: '', stable: true },
+  avgScore: 0,
+  totalAudits: 0,
+  failRate: 0,
+  commBreakdown: [],
+  topErrors: [],
+  dealershipComparison: [],
+  dealershipRows: [],
+  weeklyTypeTrend: [],
+  scriptCompliance: [],
 };
 
-const PRIORITY_CLS: Record<Priority, string> = {
-  P0: 'sa-priority-p0',
-  P1: 'sa-priority-p1',
-  P2: 'sa-priority-p2',
-};
+type ComparableDealership = NonNullable<AnalyticsOverview['dealershipRows']>[number];
 
-function InsightMini({ insight }: { insight: SectionInsight }) {
+function formatSignedHundredths(value: number | null): string {
+  if (value === null) return '—';
+  const rounded = Math.round(value * 100) / 100;
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(2)}`;
+}
+
+
+function scoreColorClass(score: number): 'sa-score-green' | 'sa-score-orange' | 'sa-score-red' {
+  if (score >= 80) return 'sa-score-green';
+  if (score >= 50) return 'sa-score-orange';
+  return 'sa-score-red';
+}
+
+function trendColorClass(value: number | null): 'sa-score-green' | 'sa-score-red' | '' {
+  if (value === null || value === 0) return '';
+  return value > 0 ? 'sa-score-green' : 'sa-score-red';
+}
+
+function BestWorstCards({ rows, onOpen }: { rows: ComparableDealership[]; onOpen?: (id: string) => void }) {
+  const active = rows.filter((row) => row.scoredCalls > 0);
+  const best = [...active].sort((a, b) => b.score - a.score).slice(0, 3);
+  const worst = [...active].sort((a, b) => a.score - b.score).slice(0, 3);
+  const renderTable = (items: ComparableDealership[]) => items.length === 0
+    ? <div className="sa-table-empty">Нет данных</div>
+    : (
+      <div className="sa-table-wrap sa-table-in-card" style={{ justifyContent: 'flex-start' }}>
+        <table className="sa-table sa-table-colored">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Точка</th>
+              <th>AI-рейтинг</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((row, index) => (
+              <tr
+                key={row.id}
+                className="sa-row-clickable"
+                role="button"
+                tabIndex={0}
+                onClick={() => onOpen?.(row.id)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    onOpen?.(row.id);
+                  }
+                }}
+              >
+                <td>{index + 1}</td>
+                <td>{row.name}</td>
+                <td><span className={scoreColorClass(row.score)}>{row.score}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
   return (
-    <div className={`sa-insight-mini ${insight.stable ? 'sa-insight-stable' : ''}`}>
-      <div className="sa-insight-mini-fact">{insight.fact}</div>
-      <div className="sa-insight-mini-interp">{insight.interpretation}</div>
-      {insight.action && !insight.stable && (
-        <div className="sa-insight-mini-action">→ {insight.action}</div>
-      )}
+    <div className="sa-dashboard-grid" style={{ marginBottom: 28 }}>
+      <BrutalCard title="Лучшие точки" className="sa-grid-card">
+        {renderTable(best)}
+      </BrutalCard>
+      <BrutalCard title="Худшие точки" className="sa-grid-card">
+        {renderTable(worst)}
+      </BrutalCard>
     </div>
   );
 }
 
-/* ────────────────────── Horizontal bar chart for errors ────────────────────── */
-
-function ErrorsChart({ data }: { data: { error: string; count: number; percent: number }[] }) {
+function IssueList({ items, labelKey = 'issue' }: { items: Array<{ issue?: string; question?: string; percent: number; count: number }>; labelKey?: 'issue' | 'question' }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  if (data.length === 0) return <div className="sa-chart-empty">Нет данных</div>;
-
-  function barColor(pct: number) {
-    if (pct >= 30) return '#F87171';
-    if (pct >= 15) return '#FBBF24';
-    return '#6366F1';
-  }
-
+  if (!items.length) return <div className="sa-meta">Нет данных</div>;
   return (
-    <div className="sa-hbar-list">
-      {data.map((d, i) => (
-        <div
-          key={d.error}
-          className={`sa-hbar-row ${hoverIdx === i ? 'sa-hbar-row-hover' : ''}`}
-          onMouseEnter={() => setHoverIdx(i)}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          <span className="sa-hbar-label">{d.error}</span>
-          <div className="sa-hbar-track">
-            <div className="sa-hbar-fill" style={{ width: `${d.percent}%`, background: barColor(d.percent) }} />
-          </div>
-          <span className="sa-hbar-score" style={{ color: 'var(--sa-text)' }}>{d.percent}%</span>
-          {hoverIdx === i && (
-            <div className="sa-hbar-tooltip">{d.count} сотрудников</div>
-          )}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/* ────────────────────── Script compliance bars ────────────────────── */
-
-function ScriptChart({ data }: { data: { block: string; rate: number }[] }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  function barColor(rate: number) {
-    if (rate >= 80) return '#34D399';
-    if (rate >= 60) return '#FBBF24';
-    return '#F87171';
-  }
-
-  return (
-    <div className="sa-hbar-list">
-      {data.map((d, i) => (
-        <div
-          key={d.block}
-          className={`sa-hbar-row ${hoverIdx === i ? 'sa-hbar-row-hover' : ''}`}
-          onMouseEnter={() => setHoverIdx(i)}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          <span className="sa-hbar-label">{d.block}</span>
-          <div className="sa-hbar-track">
-            <div className="sa-hbar-fill" style={{ width: `${d.rate}%`, background: barColor(d.rate) }} />
-          </div>
-          <span className={`sa-hbar-score ${ratingClass(d.rate)}`}>{d.rate}%</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/* ────────────────────── Dealership comparison bars ────────────────────── */
-
-function DealershipBars({ data }: { data: { name: string; score: number; delta: number }[] }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  function barColor(s: number) {
-    if (s >= 80) return '#34D399';
-    if (s >= 50) return '#FBBF24';
-    return '#F87171';
-  }
-
-  return (
-    <div className="sa-hbar-list">
-      {data.map((d, i) => (
-        <div
-          key={d.name}
-          className={`sa-hbar-row ${hoverIdx === i ? 'sa-hbar-row-hover' : ''}`}
-          onMouseEnter={() => setHoverIdx(i)}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          <span className="sa-hbar-label">{d.name}</span>
-          <div className="sa-hbar-track">
-            <div className="sa-hbar-fill" style={{ width: `${d.score}%`, background: barColor(d.score) }} />
-          </div>
-          <span className={`sa-hbar-score ${ratingClass(d.score)}`}>{d.score}</span>
-          {hoverIdx === i && (
-            <div className="sa-hbar-tooltip">
-              Динамика: {d.delta > 0 ? '+' : ''}{d.delta}
+    <div className="sa-hbar-list sa-hbar-list-thin sa-hbar-list-mono">
+      {items.slice(0, 5).map((item, index) => {
+        const label = labelKey === 'question' ? item.question : item.issue;
+        return (
+          <div
+            key={`${label}-${index}`}
+            className={`sa-hbar-row ${hoverIdx === index ? 'sa-hbar-row-hover' : ''}`}
+            onMouseEnter={() => setHoverIdx(index)}
+            onMouseLeave={() => setHoverIdx(null)}
+          >
+            <span className="sa-hbar-label">{label}</span>
+            <div className="sa-hbar-track">
+              <div className="sa-hbar-fill" style={{ width: `${item.percent}%` }} />
             </div>
-          )}
-        </div>
-      ))}
+            <span className="sa-hbar-score">{item.percent}%</span>
+            {hoverIdx === index && label && (
+              <div className="sa-hbar-tooltip sa-hbar-tooltip-name">{label}</div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
 
-/* ────────────────────── Communication donut (simple HTML) ────────────────────── */
-
-function CommBreakdown({ data }: { data: { label: string; percent: number; color: string }[] }) {
+function CategoryBreakdownCard({
+  title,
+  rows,
+}: {
+  title: string;
+  rows: Array<{ block: string; rate: number }>;
+}) {
+  if (!rows.length) return <div className="sa-chart-empty">Нет данных</div>;
   return (
-    <div className="sa-comm-grid">
-      {data.filter((d) => d.percent > 0).map((d) => (
-        <div key={d.label} className="sa-comm-stat">
-          <div className="sa-comm-stat-bar" style={{ background: d.color, width: `${Math.max(d.percent, 4)}%` }} />
-          <div className="sa-comm-stat-info">
-            <span className="sa-comm-stat-label">{d.label}</span>
-            <span className="sa-comm-stat-pct" style={{ color: d.color }}>{d.percent}%</span>
+    <BrutalCard title={title} className="sa-grid-card">
+      <div className="sa-hbar-list sa-hbar-list-thin">
+        {[...rows].sort((a, b) => a.rate - b.rate).map((item) => (
+          <div key={item.block} className="sa-hbar-row">
+            <span className="sa-hbar-label">{item.block}</span>
+            <div className="sa-hbar-track">
+              <div className="sa-hbar-fill" style={{ width: `${item.rate}%`, background: scoreBarColor(item.rate) }} />
+            </div>
+            <span className={`sa-hbar-score ${ratingClass(item.rate)}`}>{item.rate}%</span>
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
+    </BrutalCard>
+  );
+}
+
+function WeeklyTypeTrendChart({ data }: { data: NonNullable<AnalyticsOverview['weeklyTypeTrend']> }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  if (!data || data.length === 0) return <div className="sa-chart-empty">Нет данных</div>;
+
+  const W = 960, H = 260;
+  const pad = { top: 20, right: 24, bottom: 42, left: 44 };
+  const cw = W - pad.left - pad.right;
+  const ch = H - pad.top - pad.bottom;
+  const step = data.length <= 1 ? 0 : cw / (data.length - 1);
+  const xs = data.map((_, i) => pad.left + i * step);
+  const y = (score: number) => pad.top + ch - (Math.max(0, Math.min(score, 100)) / 100) * ch;
+  const path = (key: 'ownScore' | 'franchiseScore') => data
+    .map((point, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${y(point[key])}`)
+    .join(' ');
+
+  return (
+    <div className="sa-chart-wrap sa-chart-wrap-full">
+      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 10 }}>
+        <span className="sa-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ width: 10, height: 10, borderRadius: 999, background: 'var(--tb-ink, #161613)', display: 'inline-block' }} />
+          Собственные
+        </span>
+        <span className="sa-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ width: 10, height: 10, borderRadius: 999, background: '#9CA3AF', display: 'inline-block' }} />
+          Франшиза
+        </span>
+      </div>
+      <svg
+        className="sa-trend-chart-svg"
+        width="100%"
+        viewBox={`0 0 ${W} ${H}`}
+        preserveAspectRatio="xMidYMid meet"
+        onMouseLeave={() => setHoverIdx(null)}
+      >
+        {[0, 25, 50, 75, 100].map((value) => {
+          const gy = y(value);
+          return (
+            <g key={value}>
+              <line x1={pad.left} y1={gy} x2={pad.left + cw} y2={gy} stroke="var(--sa-divider)" strokeWidth="1" strokeDasharray="4" />
+              <text x={pad.left - 8} y={gy + 4} textAnchor="end" fontSize="11" fill="var(--sa-text-secondary)">{value}</text>
+            </g>
+          );
+        })}
+        {data.map((point, i) => (
+          <text key={point.week} x={xs[i]} y={H - 10} textAnchor="middle" fontSize="10" fill="var(--sa-text-secondary)">{point.week.slice(5)}</text>
+        ))}
+        <path d={path('ownScore')} fill="none" stroke="var(--tb-ink, #161613)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={path('franchiseScore')} fill="none" stroke="#9CA3AF" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        {data.map((_, i) => (
+          <rect key={`hit-${i}`} x={xs[i] - step / 2} y={pad.top} width={step || 44} height={ch} fill="transparent" onMouseEnter={() => setHoverIdx(i)} />
+        ))}
+        {hoverIdx !== null && (() => {
+          const point = data[hoverIdx];
+          const tw = 176, th = 68;
+          const tx = Math.min(Math.max(xs[hoverIdx] - tw / 2, 4), W - tw - 4);
+          const ty = Math.max(4, y(Math.max(point.ownScore, point.franchiseScore)) - th - 12);
+          return (
+            <g>
+              <line x1={xs[hoverIdx]} y1={pad.top} x2={xs[hoverIdx]} y2={pad.top + ch} stroke="var(--sa-text-secondary)" strokeWidth="1" strokeDasharray="3" opacity="0.35" />
+              <rect x={tx} y={ty} width={tw} height={th} rx="8" fill="#1F2937" opacity="0.92" />
+              <text x={tx + 10} y={ty + 16} fontSize="10" fill="#D1D5DB">Неделя: {point.week}</text>
+              <text x={tx + 10} y={ty + 34} fontSize="10" fill="#F9FAFB">Собственные: {point.ownScore} ({point.ownCount})</text>
+              <text x={tx + 10} y={ty + 52} fontSize="10" fill="#F9FAFB">Франшиза: {point.franchiseScore} ({point.franchiseCount})</text>
+            </g>
+          );
+        })()}
+      </svg>
     </div>
   );
 }
 
 /* ════════════════════ Main component ════════════════════ */
 
-export function Analytics({ summary, timeSeries = [], loading = false, onDrill }: AnalyticsProps) {
-  const data = useMemo(() => computeAnalyticsSummary(), []);
-
+function AnalyticsPanel({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <>
-      <h1 className="sa-page-title">Аналитика</h1>
-      <p className="sa-page-subtitle">Анализ данных за выбранный период</p>
+    <div className="sa-analytics-panel">
+      <h3 className="sa-analytics-panel-title">{title}</h3>
+      {children}
+    </div>
+  );
+}
 
-      {/* ═══════════════ 1) AI SUMMARY & ACTION PLAN ═══════════════ */}
-      <div className="sa-card sa-analytics-summary">
-        {/* ── Header ── */}
-        <div className="sa-analytics-summary-header">
-          <div className="sa-analytics-summary-icon">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-            </svg>
-          </div>
-          <div>
-            <h2 className="sa-analytics-summary-title">AI Summary</h2>
-            <p className="sa-meta" style={{ marginTop: 0 }}>Автоматический анализ на основе {data.totalAudits} проверок</p>
-          </div>
-          <div className="sa-analytics-summary-kpis">
-            <div className="sa-summary-kpi">
-              <span className="sa-summary-kpi-label">Средний балл</span>
-              <span className={`sa-summary-kpi-value ${ratingClass(data.avgScore)}`}>{data.avgScore}</span>
-            </div>
-            <div className="sa-summary-kpi">
-              <span className="sa-summary-kpi-label">Провалы</span>
-              <span className={`sa-summary-kpi-value ${data.failRate > 10 ? 'sa-score-red' : data.failRate > 5 ? 'sa-score-orange' : 'sa-score-green'}`}>{data.failRate}%</span>
-            </div>
-          </div>
+function AnalyticsSplitGroup({
+  title,
+  leftTitle,
+  rightTitle,
+  left,
+  right,
+}: {
+  title: string;
+  leftTitle: string;
+  rightTitle: string;
+  left: React.ReactNode;
+  right: React.ReactNode;
+}) {
+  return (
+    <div className="sa-analytics-group">
+      <h3 className="sa-analytics-group-title">{title}</h3>
+      <div className="sa-analytics-split">
+        <div className="sa-analytics-split-card">
+          <h4 className="sa-analytics-split-title">{leftTitle}</h4>
+          {left}
         </div>
-
-        {/* ── B) Key insights ── */}
-        <div className="sa-key-insights">
-          {data.keyInsights.map((ins, i) => (
-            <div key={i} className="sa-key-insight">
-              <span className={`sa-impact-dot ${IMPACT_ICON[ins.impact].cls}`} title={`Влияние: ${ins.impact}`}>{IMPACT_ICON[ins.impact].icon}</span>
-              <div className="sa-key-insight-body">
-                <div className="sa-key-insight-fact">
-                  {ins.fact}
-                  {ins.delta && <span className="sa-key-insight-delta">{ins.delta}</span>}
-                </div>
-                <div className="sa-key-insight-interp">{ins.interpretation}</div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* ── C) Action block ── */}
-        <div className="sa-action-block">
-          <h3 className="sa-action-block-title">Рекомендуемые действия</h3>
-          <div className="sa-action-list">
-            {data.actions.map((act, i) => (
-              <div key={i} className="sa-action-card">
-                <div className="sa-action-card-header">
-                  <span className={`sa-priority-badge ${PRIORITY_CLS[act.priority]}`}>{act.priority}</span>
-                  <span className="sa-action-target">{act.target}</span>
-                </div>
-                <div className="sa-action-text">{act.action}</div>
-                <div className="sa-action-details">
-                  <span className="sa-action-reason">Причина: {act.reason}</span>
-                  <span className="sa-action-effect">Ожидаемый эффект: {act.expectedEffect}</span>
-                </div>
-                <div className="sa-action-buttons">
-                  {act.drillType === 'employees' && (
-                    <button className="sa-btn-text sa-btn-sm" onClick={() => onDrill?.('employees', act.drillFilter)}>Открыть сотрудников →</button>
-                  )}
-                  {act.drillType === 'dealership' && (
-                    <button className="sa-btn-text sa-btn-sm" onClick={() => onDrill?.('dealership', act.drillFilter)}>Открыть автосалон →</button>
-                  )}
-                  {act.drillType === 'audits' && (
-                    <button className="sa-btn-text sa-btn-sm" onClick={() => onDrill?.('audits', act.drillFilter)}>Открыть проверки →</button>
-                  )}
-                  <button className="sa-btn-outline sa-btn-sm" onClick={() => exportPageToPdf('Аналитика_отчет')}>Экспорт отчёт</button>
-                </div>
-              </div>
-            ))}
-          </div>
+        <div className="sa-analytics-split-card">
+          <h4 className="sa-analytics-split-title">{rightTitle}</h4>
+          {right}
         </div>
       </div>
+    </div>
+  );
+}
 
-      {/* ═══════════════ 2) ANALYTICAL SECTIONS ═══════════════ */}
+export function Analytics({ summary: _summary, loading = false, onDrill }: AnalyticsProps) {
+  const [data, setData] = useState<AnalyticsOverview>(EMPTY_ANALYTICS);
+  const [holdings, setHoldings] = useState<HoldingItem[]>([]);
+  const [holdingsLoading, setHoldingsLoading] = useState(true);
+  const [analyticsLoading, setAnalyticsLoading] = useState(true);
+  const [analyticsError, setAnalyticsError] = useState(false);
+  const [selectedHoldingId, setSelectedHoldingId] = useGlobalHoldingFilter(holdings, !holdingsLoading);
 
-      {/* ── Dealership comparison ── */}
-      <section className="sa-section" style={{ marginTop: 28, marginBottom: 28 }}>
-        <div className="sa-section-header-row">
-          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Динамика по автосалонам</h2>
-          <InsightMini insight={data.trendInsight} />
+  useEffect(() => {
+    let cancelled = false;
+    setHoldingsLoading(true);
+    fetchHoldings({ status: 'active' })
+      .then((items) => {
+        if (!cancelled) setHoldings(items);
+      })
+      .catch(() => {
+        if (!cancelled) setHoldings([]);
+      })
+      .finally(() => {
+        if (!cancelled) setHoldingsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (holdingsLoading) return;
+    if (!selectedHoldingId) {
+      setData(EMPTY_ANALYTICS);
+      setAnalyticsError(false);
+      setAnalyticsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setAnalyticsLoading(true);
+    setAnalyticsError(false);
+    fetchAnalyticsOverview({ holdingId: selectedHoldingId })
+      .then((overview) => {
+        if (cancelled) return;
+        setData(overview ?? EMPTY_ANALYTICS);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setData(EMPTY_ANALYTICS);
+        setAnalyticsError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setAnalyticsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [holdingsLoading, selectedHoldingId]);
+
+  const isLoading = loading || holdingsLoading || analyticsLoading;
+  const dealershipRows = data.dealershipRows ?? [];
+  const phoneNumberTypeRows = data.phoneNumberTypeComparison ?? [];
+  const scoredPhoneNumberTypeRows = phoneNumberTypeRows.filter((row) => row.scoredCalls > 0);
+  const rankedRows = useMemo(
+    () => [...dealershipRows].sort((a, b) => {
+      if (a.scoredCalls === 0 && b.scoredCalls > 0) return 1;
+      if (b.scoredCalls === 0 && a.scoredCalls > 0) return -1;
+      return b.score - a.score;
+    }),
+    [dealershipRows],
+  );
+  const ownAvg = useMemo(() => {
+    const own = dealershipRows.filter((row) => row.type === 'own' && row.scoredCalls > 0);
+    return own.length ? Math.round(own.reduce((sum, row) => sum + row.score, 0) / own.length) : 0;
+  }, [dealershipRows]);
+  const franchiseAvg = useMemo(() => {
+    const franchise = dealershipRows.filter((row) => row.type === 'franchised' && row.scoredCalls > 0);
+    return franchise.length ? Math.round(franchise.reduce((sum, row) => sum + row.score, 0) / franchise.length) : 0;
+  }, [dealershipRows]);
+  const typeComparisonInsight = ownAvg || franchiseAvg
+    ? `${ownAvg >= franchiseAvg ? 'Собственные точки' : 'Франшиза'} выше на ${Math.abs(ownAvg - franchiseAvg)} балл(ов): ${ownAvg} против ${franchiseAvg}.`
+    : 'Недостаточно данных для сравнения собственных точек и франшизы.';
+
+  return (
+    <div className="sa-analytics-root">
+      <div className="sa-page-header" style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 20 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap' }}>
+          <h1 className="sa-page-title" style={{ marginBottom: 0 }}>Аналитика</h1>
+          <div className="sa-meta">За 30 дней</div>
         </div>
-        <div className="sa-card">
-          <DealershipBars data={data.dealershipComparison} />
+        <HoldingSelectPicker
+          holdings={holdings}
+          value={selectedHoldingId}
+          onChange={setSelectedHoldingId}
+          disabled={holdingsLoading || holdings.length === 0}
+          loading={holdingsLoading}
+        />
+      </div>
+
+      {analyticsError && !isLoading ? (
+        <div className="sa-empty-state" style={{ marginBottom: 20 }}>
+          <p>Не удалось загрузить аналитику. Попробуйте обновить страницу.</p>
         </div>
+      ) : null}
+
+      <section className="sa-section" style={{ marginBottom: 28 }}>
+        <div className="sa-card" style={{ marginBottom: 12, position: 'relative' }}>
+          <WeeklyTypeTrendChart data={data.weeklyTypeTrend ?? []} />
+          <div className="sa-meta" style={{ marginTop: 12 }}>{typeComparisonInsight}</div>
+        </div>
+
+        <BestWorstCards rows={dealershipRows} onOpen={(id) => onDrill?.('dealership', id)} />
       </section>
 
-      {/* ── Top errors ── */}
       <section className="sa-section" style={{ marginBottom: 28 }}>
         <div className="sa-section-header-row">
-          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Частые ошибки — Топ 10</h2>
-          <InsightMini insight={data.errorsInsight} />
+          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Собственные vs франшиза</h2>
         </div>
-        <div className="sa-card">
-          {loading ? (
-            <div className="sa-meta" style={{ padding: 24 }}>Загрузка…</div>
-          ) : (
-            <ErrorsChart data={data.topErrors} />
-          )}
+        {!!data.typeCategoryComparison?.length && (
+          <div className="sa-dashboard-grid" style={{ marginBottom: 12, alignItems: 'start' }}>
+            <CategoryBreakdownCard
+              title="Собственные"
+              rows={data.typeCategoryComparison.map((row) => ({ block: row.category, rate: row.ownScore }))}
+            />
+            <CategoryBreakdownCard
+              title="Франшиза"
+              rows={data.typeCategoryComparison.map((row) => ({ block: row.category, rate: row.franchiseScore }))}
+            />
+          </div>
+        )}
+        <div className="sa-analytics-panels sa-analytics-panels-2">
+          <AnalyticsPanel title="Топ-ошибки · собственные">
+            <IssueList items={data.typeTopErrors?.own ?? []} />
+          </AnalyticsPanel>
+          <AnalyticsPanel title="Топ-ошибки · франшиза">
+            <IssueList items={data.typeTopErrors?.franchise ?? []} />
+          </AnalyticsPanel>
         </div>
       </section>
 
-      {/* ── Script compliance ── */}
       <section className="sa-section" style={{ marginBottom: 28 }}>
         <div className="sa-section-header-row">
-          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Соблюдение скрипта</h2>
-          <InsightMini insight={data.scriptInsight} />
+          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Сравнение по типам номеров</h2>
         </div>
-        <div className="sa-card">
-          <ScriptChart data={data.scriptCompliance} />
+        <div className="sa-companies-table-wrap">
+          <table className="sa-table">
+            <thead><tr><th>Источник</th><th>Владение</th><th className="sa-text-right">AI-рейтинг</th><th className="sa-text-right">Откл. от сети</th><th className="sa-text-right">Динамика 30d</th><th className="sa-text-right">Звонков</th><th className="sa-text-right">Недозвоны</th></tr></thead>
+            <tbody>
+              {phoneNumberTypeRows.length === 0 ? <tr><td colSpan={7} className="sa-meta" style={{ padding: 24 }}>Недостаточно звонков с определённым типом номера</td></tr> : phoneNumberTypeRows.map((row, index) => (
+                <tr key={row.id}>
+                  {(() => {
+                    const trend = deltaDisplay(row.trend);
+                    return (
+                      <>
+                  <td><div className="sa-cell-name">{row.name}</div><div className="sa-cell-city">{row.scoredCalls === 0 ? 'Нет оценки' : index === 0 ? 'Лидер' : index === scoredPhoneNumberTypeRows.length - 1 && scoredPhoneNumberTypeRows.length > 1 ? 'Отстающий' : '—'}</div></td>
+                  <td>{row.ownership === 'dealership' ? 'Для точек' : row.ownership === 'user' ? 'Для пользователей' : '—'}</td>
+                  <td className="sa-text-right">{row.scoredCalls > 0 ? <span className={ratingClass(row.score)}>{row.score}</span> : '—'}</td>
+                  <td className="sa-text-right">{formatSignedHundredths(row.delta)}</td>
+                  <td className="sa-text-right"><span className={trend.cls}>{trend.text}</span></td>
+                  <td className="sa-text-right">{row.calls}</td>
+                  <td className="sa-text-right">{row.noAnswers ?? 0}</td>
+                      </>
+                    );
+                  })()}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </section>
 
-      {/* ── Communication quality ── */}
       <section className="sa-section" style={{ marginBottom: 28 }}>
         <div className="sa-section-header-row">
-          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Качество коммуникации</h2>
-          <InsightMini insight={data.commInsight} />
+          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Рейтинг точек</h2>
         </div>
-        <div className="sa-card">
-          <CommBreakdown data={data.commBreakdown} />
+        <div className="sa-companies-table-wrap">
+          <table className="sa-table">
+            <thead>
+              <tr>
+                <th className="sa-text-right">#</th>
+                <th>Точка</th>
+                <th>Компания</th>
+                <th>Тип</th>
+                <th className="sa-text-right">AI-рейтинг</th>
+                <th className="sa-text-right">Откл. от сети</th>
+                <th className="sa-text-right">Динамика 30d</th>
+                <th className="sa-text-right">Звонков</th>
+                <th className="sa-text-right">Недозвоны</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dealershipRows.length === 0 ? (
+                <tr><td colSpan={9} className="sa-meta" style={{ padding: 24 }}>Нет привязанных точек для аналитики</td></tr>
+              ) : (
+                rankedRows.map((row, index) => {
+                  const trend = deltaDisplay(row.delta);
+                  return (
+                    <tr key={row.id} className="sa-row-clickable" onClick={() => onDrill?.('dealership', row.id)}>
+                      <td className="sa-text-right">{index + 1}</td>
+                      <td style={{ fontWeight: 600 }}>{row.name}</td>
+                      <td>{row.dealer}</td>
+                      <td>{row.type === 'franchised' ? 'Франшиза' : 'Собственная'}</td>
+                      <td className="sa-text-right">{row.scoredCalls > 0 ? <span className={ratingClass(row.score)}>{row.score}</span> : '—'}</td>
+                      <td className="sa-text-right">{formatSignedHundredths(
+                        row.scoredCalls > 0 && (data.meta?.scoredCalls ?? 0) > 0
+                          ? row.score - data.avgScore
+                          : null,
+                      )}</td>
+                      <td className="sa-text-right"><span className={trend.cls}>{trend.text}</span></td>
+                      <td className="sa-text-right">{row.calls}</td>
+                      <td className="sa-text-right">{row.noAnswers ?? 0}</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
       </section>
-    </>
+
+      <section className="sa-section" style={{ marginBottom: 28 }}>
+        <div className="sa-section-header-row">
+          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Лидеры и отстающие</h2>
+        </div>
+        <div className="sa-analytics-groups">
+          <AnalyticsSplitGroup
+            title="Ошибки"
+            leftTitle="Лидеры"
+            rightTitle="Отстающие"
+            left={<IssueList items={data.leadersLaggards?.leadersErrors ?? []} />}
+            right={<IssueList items={data.leadersLaggards?.laggardsErrors ?? []} />}
+          />
+          <AnalyticsSplitGroup
+            title="Сложные вопросы"
+            leftTitle="Лидеры"
+            rightTitle="Отстающие"
+            left={<IssueList items={data.leadersLaggards?.leadersQuestions ?? []} labelKey="question" />}
+            right={<IssueList items={data.leadersLaggards?.laggardsQuestions ?? []} labelKey="question" />}
+          />
+        </div>
+      </section>
+
+    </div>
   );
 }

@@ -1,4 +1,5 @@
-import { openai } from '../lib/openaiClient';
+import { compatibleChatTemperature, openai } from '../lib/openaiClient';
+import { config } from '../config';
 import type { Car } from '../data/carLoader';
 import type { DialogState } from '../state/defaultState';
 import type { ConversationPhase } from '../logic/phaseManager';
@@ -41,6 +42,8 @@ export interface VirtualClientInput {
   strictness?: Strictness;
   max_client_turns?: number;
   behaviorSignal?: BehaviorSignal;
+  /** Full phone scenario prompt used by outbound-call agents. */
+  scenarioPrompt?: string;
   /** For voice: use lower max_tokens so the model answers shorter and faster. */
   maxResponseTokens?: number;
 }
@@ -107,16 +110,12 @@ React to it as follows:
    - Example: "Простите, но мне не нравится такой тон." / "Это неуместно."
    - If behavior_severity is HIGH, respond once and set end_conversation=true.
 
-2. If manager_behavior is "low_effort" (e.g. "ок", "хз", one-word answer):
-   - NEVER say "спасибо" or "понятно" to a lazy answer.
-   - Be direct: "Можете ответить конкретнее?" / "Мне нужен развёрнутый ответ."
-   - If this is the 2nd low-effort in a row (low_effort_streak >= 2), be firmer:
-     "Я задаю конкретные вопросы. Мне нужны нормальные ответы."
-
-3. If manager_behavior is "evasion":
-   - Say directly that you noticed the question was dodged:
-     "Вы не ответили на мой вопрос." / "Я спрашивал о другом."
-   - Do NOT repeat the question more than once.
+2. If manager_behavior is "low_effort" or "evasion":
+   - Treat these flags as diagnostics for post-call analytics only. Do NOT grade or confront the manager in the live dialog.
+   - Accept any understandable short, partial, approximate, numeric or differently worded reply as an answer.
+   - Briefly acknowledge it in Russian (for example, "Понял", "Хорошо" or "Ладно") and move to the next topic.
+   - NEVER say "Вы не ответили", "Я спрашивал о другом" or demand a more detailed/correct answer.
+   - Do NOT repeat or rephrase the same question to obtain the expected answer.
 
 4. If manager_behavior is "dismissive" (prohibited phrases like "посмотрите на сайте"):
    - React with mild frustration: "Я звоню именно чтобы узнать от вас, а не с сайта."
@@ -190,6 +189,13 @@ Set end_conversation=true when:
 === FIRST MESSAGE ===
 If manager_last_message is empty, start as a buyer who saw the ad and wants to check availability.`;
 
+const ACTIVE_SCENARIO_SYSTEM_OVERRIDE = `=== ACTIVE SCENARIO OVERRIDE (HIGHEST PRIORITY) ===
+The request contains a PHONE SCENARIO PROMPT. It defines the customer's actual role, topic, needs, questions and desired next step.
+Follow that scenario exactly. Treat every car-sales assumption in the generic prompt as legacy fallback guidance only.
+Do not mention buying a car, an advertisement, availability, credit, trade-in, a test drive or competitors unless the active scenario explicitly requires it.
+Remain a realistic customer speaking Russian, never switch to the employee/manager role, and keep the strict JSON output format.
+The live customer conducts the conversation but does not evaluate the employee. Expected answers and success criteria are reserved for post-call analytics: never force the employee to reproduce them, and never loop on a partially answered question.`;
+
 // ── Helpers ──
 
 function carSummary(car: Car): string {
@@ -223,6 +229,23 @@ const HISTORY_LIMIT = 8;
 const MAX_RESPONSE_TOKENS = 500;
 const FALLBACK_CLIENT_MESSAGE = 'Здравствуйте! Я увидел объявление о вашем автомобиле. Он ещё доступен для покупки?';
 
+/**
+ * Emergency text used only when the model returned no content. A bare
+ * acknowledgement made the trainer repeat "Понял, хорошо" forever,
+ * because it neither moved the conversation nor changed its state.
+ */
+export function buildProgressingVirtualClientFallback(input: Pick<VirtualClientInput, 'manager_last_message' | 'state'>): string {
+  if (!input.manager_last_message.trim()) return FALLBACK_CLIENT_MESSAGE;
+  const turn = Math.max(0, Number(input.state.client_turns || 0));
+  const messages = [
+    'Понятно. Расскажите, пожалуйста, подробнее о вашем предложении.',
+    'Хорошо. А какие варианты вы можете предложить?',
+    'Понятно. А что по условиям и итоговой стоимости?',
+    'Хорошо. Какой следующий шаг вы предлагаете?',
+  ];
+  return messages[turn % messages.length];
+}
+
 function topicSummary(state: DialogState): string {
   const lines: string[] = [];
   for (const [code, ts] of Object.entries(state.topics)) {
@@ -235,20 +258,20 @@ function topicSummary(state: DialogState): string {
 
 // ── Parse ──
 
-function extractMessageFromRaw(raw: string): string {
+function extractMessageFromRaw(raw: string, fallbackMessage = FALLBACK_CLIENT_MESSAGE): string {
   const cleaned = raw.trim();
   const jsonMatch = cleaned.match(/"client_message"\s*:\s*"((?:[^"\\]|\\.)*)"/);
   if (jsonMatch?.[1]) {
-    return jsonMatch[1].replace(/\\"/g, '"').trim() || FALLBACK_CLIENT_MESSAGE;
+    return jsonMatch[1].replace(/\\"/g, '"').trim() || fallbackMessage;
   }
   const firstLine = cleaned.split('\n')[0]?.trim() || '';
   if (firstLine.length > 5 && firstLine.length < 500 && !firstLine.startsWith('{')) {
     return firstLine;
   }
-  return FALLBACK_CLIENT_MESSAGE;
+  return fallbackMessage;
 }
 
-function parseVirtualClientOutput(raw: string, currentState: DialogState): VirtualClientOutput {
+function parseVirtualClientOutput(raw: string, currentState: DialogState, fallbackMessage = FALLBACK_CLIENT_MESSAGE): VirtualClientOutput {
   let cleaned = raw.replace(/^```json\s*|\s*```$/g, '').trim();
   let parsed: any;
 
@@ -264,7 +287,7 @@ function parseVirtualClientOutput(raw: string, currentState: DialogState): Virtu
         parsed = JSON.parse(cleaned);
       } catch {
         console.warn('[virtualClient] JSON.parse failed, fallback. Raw:', cleaned.slice(0, 300));
-        return buildFallbackOutput(extractMessageFromRaw(cleaned), currentState);
+        return buildFallbackOutput(extractMessageFromRaw(cleaned, fallbackMessage), currentState);
       }
     }
   }
@@ -272,7 +295,7 @@ function parseVirtualClientOutput(raw: string, currentState: DialogState): Virtu
   const o = parsed && typeof parsed === 'object' ? parsed : {};
   let msg = typeof o.client_message === 'string' ? o.client_message.trim() : '';
   if (!msg) {
-    msg = extractMessageFromRaw(cleaned);
+    msg = extractMessageFromRaw(cleaned, fallbackMessage);
   }
 
   const endConv = o.end_conversation === true;
@@ -324,7 +347,7 @@ function parseVirtualClientOutput(raw: string, currentState: DialogState): Virtu
   }
 
   return {
-    client_message: msg || FALLBACK_CLIENT_MESSAGE,
+    client_message: msg || fallbackMessage,
     end_conversation: endConv,
     reason,
     diagnostics,
@@ -370,7 +393,9 @@ export async function getVirtualClientReply(input: VirtualClientInput): Promise<
   const objType: ObjectionType = input.state.objection_triggered ?? 'price';
 
   const profileDesc = profileToPromptDescription(profile);
+  const hasActiveScenario = Boolean(input.scenarioPrompt?.trim());
   const systemPrompt = SYSTEM_PROMPT.replace('{PROFILE_DESCRIPTION}', profileDesc);
+  const fallbackMessage = buildProgressingVirtualClientFallback(input);
 
   // Build behavior alert for the CustomerAgent
   const beh = input.behaviorSignal;
@@ -393,11 +418,18 @@ export async function getVirtualClientReply(input: VirtualClientInput): Promise<
     ].filter(Boolean).join('\n');
   }
 
-  const userContent = `=== CAR DATA ===
+  const defaultSalesContext = hasActiveScenario ? '' : `=== CAR DATA ===
 ${carStr}
 
 === DEALERSHIP ===
 ${input.dealership}
+`;
+  const activeScenarioContext = hasActiveScenario
+    ? `=== PHONE SCENARIO PROMPT (PRIORITY) ===\n${input.scenarioPrompt}\n`
+    : '';
+
+  const userContent = `${activeScenarioContext}
+${defaultSalesContext}
 
 === SESSION STATE ===
 phase: ${input.state.phase}
@@ -422,9 +454,13 @@ ${input.manager_last_message ? `"${input.manager_last_message}"` : '(first messa
 ${historyStr ? `=== CONVERSATION HISTORY ===\n${historyStr}\n` : ''}
 INSTRUCTIONS:
 - If client_turns >= ${maxClientTurns}, set end_conversation=true.
+- If PHONE SCENARIO PROMPT is provided, follow it as the primary dialog script. Generic phase rules only fill gaps.
+- In this JSON environment, never include end_call(...) in client_message; use end_conversation=true and reason instead.
 - Progress through phases naturally. Current phase: ${input.state.phase}.
-- In phase money_and_objections, trigger objection type: ${objType}.
-- REACT TO BEHAVIOR ALERT: if toxic/low_effort/evasion, respond firmly per the rules.
+${hasActiveScenario
+    ? '- Ignore automotive topic and objection fields when they are not part of the active scenario.'
+    : `- In phase money_and_objections, trigger objection type: ${objType}.`}
+- REACT firmly only to toxic/bad-tone behavior. Treat low_effort/evasion as silent analytics signals and continue the dialog without retrying the question.
 - Report diagnostics accurately.
 - Return ONLY valid JSON.`;
 
@@ -432,16 +468,26 @@ INSTRUCTIONS:
   try {
     const maxTokens = input.maxResponseTokens ?? MAX_RESPONSE_TOKENS;
     const response = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
+      model: config.openaiChatModel,
       messages: [
         { role: 'system', content: systemPrompt },
+        ...(hasActiveScenario ? [{ role: 'system' as const, content: ACTIVE_SCENARIO_SYSTEM_OVERRIDE }] : []),
         { role: 'user', content: userContent },
       ],
       response_format: { type: 'json_object' },
-      temperature: 0.4,
-      max_tokens: maxTokens,
+      ...compatibleChatTemperature(config.openaiChatModel, 0.4),
+      max_completion_tokens: maxTokens,
     });
-    content = response.choices[0]?.message?.content ?? null;
+    const choice = response.choices[0];
+    content = choice?.message?.content ?? null;
+    if (!content?.trim()) {
+      console.warn('[virtualClient] model returned no content', {
+        model: config.openaiChatModel,
+        finishReason: choice?.finish_reason ?? null,
+        refusal: choice?.message?.refusal ?? null,
+        usage: response.usage ?? null,
+      });
+    }
   } catch (apiErr) {
     const err = apiErr as { status?: number; code?: string; message?: string };
     const status = err?.status;
@@ -471,8 +517,8 @@ INSTRUCTIONS:
 
   if (!content?.trim()) {
     console.warn('[virtualClient] empty response, fallback');
-    return buildFallbackOutput(FALLBACK_CLIENT_MESSAGE, input.state);
+    return buildFallbackOutput(fallbackMessage, input.state);
   }
 
-  return parseVirtualClientOutput(content, input.state);
+  return parseVirtualClientOutput(content, input.state, fallbackMessage);
 }

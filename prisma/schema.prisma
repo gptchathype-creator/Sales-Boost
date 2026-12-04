@@ -31,8 +31,44 @@ model Account {
   phoneNumbers   PhoneNumber[]
   createdPermissionTemplates PermissionTemplate[] @relation("PermissionTemplateCreatedBy")
   permissionTemplateAssignments AccountPermissionTemplateAssignment[]
+  requestedSupportTickets SupportTicket[] @relation("SupportTicketRequester")
+  assignedSupportTickets SupportTicket[] @relation("SupportTicketAssignee")
+  supportMessages SupportMessage[] @relation("SupportMessageAuthor")
+  supportStatusChanges SupportTicketStatusHistory[] @relation("SupportStatusChangedBy")
+  supportRatings SupportTicketRating[] @relation("SupportRatingAuthor")
 
   @@map("accounts")
+}
+
+/// Curated first-party product events used by the superadmin activity dashboard.
+/// Business data remains in its domain tables; this model records user interaction
+/// events that cannot be reconstructed later (page/report/recommendation views).
+model ProductAnalyticsEvent {
+  id               String   @id @default(cuid())
+  initiatedBy      String   @default("user")
+  eventName        String
+  accountId        String?
+  role             String?
+  companyId        String?
+  branchId     String?
+  employeeId        String?
+  targetType       String?
+  targetId         String?
+  route            String?
+  clientSessionId  String?
+  propertiesJson   String   @default("{}")
+  deduplicationKey String?  @unique
+  occurredAt       DateTime @default(now())
+  createdAt        DateTime @default(now())
+
+  @@index([initiatedBy, occurredAt])
+  @@index([eventName, occurredAt])
+  @@index([accountId, occurredAt])
+  @@index([role, occurredAt])
+  @@index([companyId, occurredAt])
+  @@index([branchId, occurredAt])
+  @@index([employeeId, occurredAt])
+  @@map("product_analytics_events")
 }
 
 /// Organizational root: a holding/group of dealerships.
@@ -40,13 +76,30 @@ model Holding {
   id          String   @id @default(cuid())
   name        String
   code        String?  @unique
+  description String?
   type        String   @default("own") // "own" | "franchised"
+  isTest      Boolean  @default(false)
   isActive    Boolean  @default(true)
+  isDeleted   Boolean  @default(false)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  billingEnabled Boolean @default(false)
+  billingPayments BillingPayment[]
+  billingChanges BillingChange[]
+
   dealerships Dealership[]
   memberships AccountMembership[]
+  dealershipDirections DealershipDirection[]
+  phoneNumberTypes PhoneNumberType[]
+  importSources ImportSource[]
+  callCustomerProfiles CallCustomerProfile[]
+  callScripts CallScript[]
+  evaluationChecklists EvaluationChecklist[]
+  callPlans CallPlan[]
+  trainerSessions TrainerSession[]
+  trainerDailyPlans TrainerDailyPlan[]
+  supportTickets SupportTicket[]
 
   @@map("holdings")
 }
@@ -57,13 +110,16 @@ model Dealership {
   holdingId   String?
   name        String
   code        String?  @unique
+  description String?
   type        String   @default("own") // "own" | "franchised"
   directionsJson String @default("[]")
   city        String?
   address     String?
   workingHoursFrom String   @default("09:00")
   workingHoursTo   String   @default("21:00")
+  timezoneOffsetMinutes Int @default(180)
   isActive    Boolean  @default(true)
+  isDeleted   Boolean  @default(false)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -71,9 +127,313 @@ model Dealership {
   memberships     AccountMembership[]
   managerProfiles ManagerProfile[]
   phoneNumbers    PhoneNumber[]
+  voiceCallSessions VoiceCallSession[]
+  trainerSessions TrainerSession[]
+  trainerDailyPlans TrainerDailyPlan[]
+  supportTickets SupportTicket[]
 
   @@index([holdingId])
   @@map("dealerships")
+}
+
+model DealershipDirection {
+  id        String   @id @default(cuid())
+  holdingId String
+  name      String
+  code      String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  holding   Holding  @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+
+  @@unique([holdingId, name])
+  @@unique([holdingId, code])
+  @@index([holdingId, isActive])
+  @@map("dealership_directions")
+}
+
+model ImportSource {
+  id          String   @id @default(cuid())
+  holdingId   String?
+  name        String
+  url         String
+  format      String
+  status      String   @default("active")
+  schedule    String?
+  itemsPath   String
+  entityType  String
+  aiConfigJson String
+  tagRulesJson String @default("[]")
+  lastRunAt   DateTime?
+  lastError   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  items       ImportedItem[]
+  runs        ImportRun[]
+  holding     Holding? @relation(fields: [holdingId], references: [id], onDelete: SetNull)
+
+  @@index([status])
+  @@index([holdingId])
+  @@map("import_sources")
+}
+
+model ImportedItem {
+  id             String   @id @default(cuid())
+  importSourceId String
+  externalId     String?
+  title          String
+  description    String
+  rawDataJson    String
+  normalizedDataJson String
+  tagsJson       String   @default("[]")
+  contentHash    String
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  importSource   ImportSource @relation(fields: [importSourceId], references: [id], onDelete: Cascade)
+
+  @@unique([importSourceId, contentHash])
+  @@index([importSourceId])
+  @@index([externalId])
+  @@index([importSourceId, isActive])
+  @@map("imported_items")
+}
+
+model CallCustomerProfile {
+  id                 String   @id @default(cuid())
+  holdingId          String
+  name               String
+  voiceId            String
+  age                Int
+  ageFrom            Int      @default(35)
+  ageTo              Int      @default(35)
+  character          String   @default("")
+  temperament        String
+  patience           String
+  replyLength        String
+  communicationStyle String   @default("")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  holding            Holding  @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+
+  @@index([holdingId, updatedAt])
+  @@map("call_customer_profiles")
+}
+
+model CallCustomerVoice {
+  id             String   @id
+  name           String
+  elevenLabsCode String?
+  openaiCode     String?
+  isEnabled      Boolean  @default(true)
+  isDeleted      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([isDeleted, isEnabled, name])
+  @@map("call_customer_voices")
+}
+
+model DemoCallVoice {
+  id                    String   @id
+  name                  String
+  description           String   @default("")
+  gender                String
+  elevenLabsVoiceId     String
+  communicationModifier String   @default("")
+  sortOrder             Int      @default(0)
+  isEnabled             Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([isEnabled, sortOrder])
+  @@map("demo_call_voices")
+}
+
+model DemoCallProfile {
+  id                 String   @id
+  name               String
+  age                Int
+  ageFrom            Int      @default(35)
+  ageTo              Int      @default(35)
+  character          String   @default("")
+  temperament        String
+  patience           String
+  replyLength        String
+  communicationStyle String   @default("")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  scripts            DemoCallScript[]
+
+  @@map("demo_call_profiles")
+}
+
+model DemoCallScript {
+  id                  String   @id
+  profileId           String
+  name                String
+  companyName         String   @default("")
+  companyDescription  String   @default("")
+  itemTitle           String   @default("")
+  context             String   @default("")
+  dataText            String   @default("")
+  objectionsJson      String   @default("[]")
+  questionsJson       String   @default("[]")
+  successCriteriaJson String   @default("[]")
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  profile             DemoCallProfile @relation(fields: [profileId], references: [id], onDelete: Restrict)
+
+  @@index([profileId])
+  @@map("demo_call_scripts")
+}
+
+model CallReportProblem {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  title     String
+  category  String
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@index([category])
+  @@map("call_report_problem_catalog")
+}
+
+model CallScript {
+  id                  String   @id @default(cuid())
+  holdingId           String
+  name                String
+  profileIdsJson      String   @default("[]")
+  context             String   @default("")
+  dataConditionJson   String   @default("{}")
+  objectionsJson      String   @default("[]")
+  questionsJson       String   @default("[]")
+  successCriteriaJson String   @default("[]")
+  checklistId         String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  holding             Holding  @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+  checklist           EvaluationChecklist? @relation(fields: [checklistId], references: [id], onDelete: SetNull)
+  trainerSessions     TrainerSession[]
+
+  @@index([holdingId, updatedAt])
+  @@index([checklistId])
+  @@map("call_scripts")
+}
+
+model EvaluationChecklist {
+  id               String   @id @default(cuid())
+  holdingId        String?
+  name             String
+  isTemplate       Boolean  @default(false)
+  sourceTemplateId String?
+  itemsJson        String   @default("[]")
+  isArchived       Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  holding          Holding? @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+  scripts          CallScript[]
+
+  @@index([holdingId, isArchived, updatedAt])
+  @@index([isTemplate, isArchived])
+  @@map("evaluation_checklists")
+}
+
+model CallPlan {
+  id                  String   @id @default(cuid())
+  holdingId           String
+  name                String
+  targetType          String   // "employees" | "dealerships"
+  targetIdsJson       String   @default("[]")
+  scriptId            String
+  phoneNumberTypeId   String
+  targetPhoneScope    String   @default("employees") // "employees" | "dealerships" | "all"
+  employeePhoneNumberTypeId   String?
+  dealershipPhoneNumberTypeId String?
+  frequency           String   // "manual" | "daily" | "weekly"
+  weekdaysJson        String   @default("[1,2,3,4,5,6,0]")
+  callTimeFrom        String
+  callTimeTo          String
+  timezoneOffsetMinutes Int    @default(180)
+  lastInitiatedAt     DateTime?
+  lastBatchId         String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  holding             Holding  @relation(fields: [holdingId], references: [id], onDelete: Cascade)
+  calls               CallPlanCall[]
+  voiceCallSessions   VoiceCallSession[]
+
+  @@index([holdingId, updatedAt])
+  @@map("call_plans")
+}
+
+model CallPlanCall {
+  id                  String   @id @default(cuid())
+  planId              String
+  callId              String   @unique
+  employeeId          String?
+  employeeName        String?
+  dealershipId        String?
+  dealershipName      String?
+  phone               String
+  phoneNumberTypeId   String
+  phoneNumberId       String?
+  targetKind          String   @default("employee") // "employee" | "dealership"
+  scriptId            String
+  profileId           String?
+  importedItemId      String?
+  promptText          String
+  criteriaJson        String   @default("[]")
+  status              String   @default("running")
+  outcome             String?
+  scheduledAt         DateTime?
+  startedAt           DateTime @default(now())
+  endedAt             DateTime?
+  transcriptJson      String?
+  evaluationJson      String?
+  totalScore          Float?
+  failureReason       String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  plan                CallPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId, startedAt])
+  @@index([planId, scheduledAt])
+  @@index([planId, phoneNumberId, scheduledAt])
+  @@index([status, scheduledAt])
+  @@map("call_plan_calls")
+}
+
+model ImportRun {
+  id             String   @id @default(cuid())
+  importSourceId String
+  status         String
+  startedAt      DateTime @default(now())
+  finishedAt     DateTime?
+  totalItems     Int      @default(0)
+  createdItems   Int      @default(0)
+  updatedItems   Int      @default(0)
+  skippedItems   Int      @default(0)
+  errorMessage   String?
+
+  importSource   ImportSource @relation(fields: [importSourceId], references: [id], onDelete: Cascade)
+
+  @@index([importSourceId, startedAt])
+  @@map("import_runs")
 }
 
 model CityDictionary {
@@ -89,14 +449,17 @@ model CityDictionary {
 
 model PhoneNumberType {
   id        String   @id @default(cuid())
+  holdingId String?
   name      String
   ownership String   // "dealership" | "user"
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  holding      Holding?      @relation(fields: [holdingId], references: [id], onDelete: SetNull)
   phoneNumbers PhoneNumber[]
 
+  @@index([holdingId])
   @@index([ownership, isActive])
   @@map("phone_number_types")
 }
@@ -138,6 +501,11 @@ model ManagerProfile {
   dealership      Dealership @relation(fields: [dealershipId], references: [id], onDelete: Cascade)
   account         Account?   @relation(fields: [accountId], references: [id], onDelete: SetNull)
   telegramUser    User?      @relation("TelegramUserManagerProfile", fields: [telegramUserId], references: [id], onDelete: SetNull)
+  voiceCallSessions VoiceCallSession[]
+  trainerSessions TrainerSession[]
+  trainerScores TrainerScore[]
+  trainerStreak TrainerStreak?
+  trainerDailyPlans TrainerDailyPlan[]
 
   @@index([dealershipId])
   @@index([accountId])
@@ -278,6 +646,101 @@ model TrainingSession {
   @@map("training_sessions")
 }
 
+model TrainerSession {
+  id                     String    @id @default(cuid())
+  employeeId             String
+  branchId               String?
+  companyId              String?
+  sessionType            String    // "plan" | "free"
+  scenarioId             String?
+  title                  String?
+  status                 String    @default("in_progress") // "in_progress" | "completed" | "cancelled" | "failed" | "paused"
+  difficulty             String    @default("medium") // "easy" | "medium" | "hard"
+  clientType             String?   // "random" | configured client category
+  elevenLabsConversationId String?
+  caseContextJson        String    @default("{}")
+  transcriptJson         String    @default("[]")
+  evaluationJson         String?
+  reportCheckpointJson   String?   // private resumable report draft, never a published report
+  dimensionsJson         String?
+  checklistResultsJson   String?
+  objectionsAnalysisJson String?
+  topRecommendationsJson String?
+  score                  Float?
+  baseScore              Float?
+  multiplier             Float     @default(1)
+  finalPoints            Int?
+  durationSec            Int?
+  failureReason          String?
+  startedAt              DateTime  @default(now())
+  completedAt            DateTime?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  employee               ManagerProfile @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  branch                 Dealership?    @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  company                Holding?       @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  scenario               CallScript?    @relation(fields: [scenarioId], references: [id], onDelete: SetNull)
+  scoreEntry             TrainerScore?
+
+  @@index([employeeId, startedAt])
+  @@index([branchId, startedAt])
+  @@index([companyId, startedAt])
+  @@index([scenarioId, startedAt])
+  @@index([elevenLabsConversationId])
+  @@index([sessionType, status])
+  @@map("trainer_sessions")
+}
+
+model TrainerScore {
+  id               String   @id @default(cuid())
+  employeeId       String
+  trainerSessionId String   @unique
+  baseScore        Float
+  multiplier       Float
+  finalScore       Int
+  earnedAt         DateTime @default(now())
+
+  employee         ManagerProfile  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  trainerSession   TrainerSession  @relation(fields: [trainerSessionId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, earnedAt])
+  @@map("trainer_scores")
+}
+
+model TrainerStreak {
+  employeeId       String   @id
+  currentStreak    Int      @default(0)
+  longestStreak    Int      @default(0)
+  lastActiveDate   String?
+  updatedAt        DateTime @updatedAt
+
+  employee         ManagerProfile @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@map("trainer_streaks")
+}
+
+model TrainerDailyPlan {
+  id               String   @id @default(cuid())
+  employeeId       String
+  companyId        String?
+  branchId         String?
+  planDate         String
+  sessionsJson     String   @default("[]")
+  generatedAt      DateTime @default(now())
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  employee         ManagerProfile @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  company          Holding?       @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  branch           Dealership?    @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  @@unique([employeeId, planDate])
+  @@index([companyId, planDate])
+  @@index([branchId, planDate])
+  @@map("trainer_daily_plans")
+}
+
 model DialogMessage {
   id        Int      @id @default(autoincrement())
   sessionId Int
@@ -368,21 +831,188 @@ model AttemptAnswer {
 }
 
 // Voice call session: one row per call (same phone can have many sessions = history of calls).
+// Durable initial call-analysis backlog. The single application process owns
+// execution; queued/interrupted rows are recovered after its restart.
+model CallAnalysisJob {
+  callId      String   @id
+  runId       String
+  payloadJson String
+  status      String   @default("queued")
+  queuedAt    DateTime @default(now())
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  updatedAt   DateTime @updatedAt
+  @@index([status, queuedAt])
+  @@map("call_analysis_jobs")
+}
+
 model VoiceCallSession {
   id               Int       @id @default(autoincrement())
   callId           String    @unique  // UUID from start-voice-call
   to               String    // normalized phone +7...
   scenario         String?   // "dialog" | "realtime" | "realtime_pure"
+  source           String    @default("manual") // "manual" | "scheduled" | "batch" | "demo"
+  dealershipId     String?
+  managerId        String?
+  attributionType  String?   // "manager" | "dealership"
+  attributionSource         String? // "dial_target" | "post_call_self_introduction"
+  attributionReason         String? // machine-readable attribution outcome
+  attributionConfidence     Float?
+  attributionIntroducedName String?
+  attributionEvidence       String?
+  planId           String?
+  phoneNumberId          String?   // source phone number snapshot
+  phoneNumberTypeId      String?   // source type snapshot
+  phoneNumberTypeName    String?   // display name snapshot (e.g. Avito)
+  phoneNumberOwnership   String?   // "dealership" | "user"
   startedAt        DateTime  @default(now())
+  connectedAt      DateTime?
   endedAt          DateTime?
   outcome          String?   // "completed" | "no_answer" | "busy" | "failed" | "disconnected"
+  answerTimeSec    Int?      // seconds from call initialization to connected
   durationSec      Int?      // talk time in seconds (null if no answer)
+  talkDurationSec  Int?      // explicit talk time in seconds for analytics
   transcriptJson   String?   // JSON: [{ role: "manager"|"client", text: string }]
+  originalTranscriptJson String? // original realtime ASR, when a recording was retranscribed
+  retranscriptionJson String? // JSON: second-pass model and result status
   evaluationJson   String?   // same shape as TrainingSession.evaluationJson (V2)
+  reportCheckpointJson String? // private resumable report draft, cleared after publication
+  dimensionsJson   String?   // JSON: 4 dimension scores extracted from evaluationJson
+  checklistResultsJson String? // JSON: checklist results extracted from evaluationJson
+  caseContextJson  String?   // JSON: scenario/profile/item context used for the call
+  ipAddress        String?   // requester IP for public demo calls
+  ivrDetected      Boolean   @default(false) // IVR was detected during this call
+  ivrPathJson      String?   // JSON array with accumulated IVR selections, e.g. ["3","2"]
+  voxSessionId     String?   // Voximplant call_session_history_id
+  recordingStatus String?   // "pending" | "processing" | "ready" | "failed"
+  recordingUrl    String?   // stable URL served by our storage/API
+  voxRecordId     String?   // Voximplant record_id
   totalScore       Float?    // 0-100
   failureReason    String?   // if early fail
 
+  dealership       Dealership?     @relation(fields: [dealershipId], references: [id], onDelete: SetNull)
+  manager          ManagerProfile? @relation(fields: [managerId], references: [id], onDelete: SetNull)
+  plan             CallPlan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
+
+  @@index([dealershipId, startedAt])
+  @@index([managerId, startedAt])
+  @@index([to])
+  @@index([planId, startedAt])
+  @@index([source, startedAt])
+  @@index([phoneNumberTypeId, startedAt])
+  @@index([phoneNumberOwnership, startedAt])
+  @@index([voxSessionId])
   @@map("voice_call_sessions")
+}
+
+// Append-only provider expense ledger. Aggregates in internal analytics are derived from these rows.
+model CostEvent {
+  id                String   @id @default(cuid())
+  provider          String   // "proxyapi" | "elevenlabs" | "voximplant"
+  category          String   // "llm" | "stt" | "tts" | "agent" | "telephony" | "recording" | "other"
+  stage             String?
+  entityType        String?  // "voice_call" | "trainer_session" | other product unit
+  entityId          String?
+  companyId         String?
+  externalId        String?
+  model             String?
+  quantity          Float?
+  quantityUnit      String?
+  inputUnits        Int?
+  outputUnits       Int?
+  amountOriginal    Float
+  currency          String
+  amountRub         Float?
+  exchangeRateToRub Float?
+  exchangeRateDate  DateTime?
+  exchangeRateSource String?
+  tariffId           String?
+  tariffEffectiveAt  DateTime?
+  includedInTotals   Boolean  @default(true) // false for per-entity allocations already represented by account transactions
+  status            String   @default("estimated") // "estimated" | "confirmed"
+  rawJson           String?
+  occurredAt        DateTime @default(now())
+  syncedAt          DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([provider, externalId])
+  @@index([occurredAt])
+  @@index([provider, occurredAt])
+  @@index([entityType, entityId])
+  @@index([companyId, occurredAt])
+  @@map("cost_events")
+}
+
+// User-defined recurring infrastructure costs included in every calendar month.
+model MonthlyTechnicalExpense {
+  id        String   @id @default(cuid())
+  name      String
+  amountRub Float
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([isActive, createdAt])
+  @@map("monthly_technical_expenses")
+}
+
+model ProviderTariff {
+  id          String   @id @default(cuid())
+  provider    String
+  model       String
+  currency    String   @default("RUB")
+  ratesJson   String
+  rawHash     String
+  sourceUrl   String
+  effectiveAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([provider, model, rawHash])
+  @@index([provider, model, effectiveAt])
+  @@map("provider_tariffs")
+}
+
+model ProviderBalanceSnapshot {
+  id                 String   @id @default(cuid())
+  provider           String
+  balance            Float
+  used               Float?
+  limit              Float?
+  unit               String
+  currency           String?
+  balanceRub         Float?
+  exchangeRateToRub  Float?
+  exchangeRateDate   DateTime?
+  exchangeRateSource String?
+  resetAt            DateTime?
+  capturedHour       DateTime
+  capturedAt         DateTime @default(now())
+  rawJson             String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@unique([provider, capturedHour])
+  @@index([provider, capturedAt])
+  @@map("provider_balance_snapshots")
+}
+
+model ExchangeRate {
+  id            String   @id @default(cuid())
+  baseCurrency  String
+  quoteCurrency String   @default("RUB")
+  rate          Float
+  rateDate      DateTime
+  source        String   @default("cbr")
+  fetchedAt     DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([baseCurrency, quoteCurrency, rateDate, source])
+  @@index([baseCurrency, quoteCurrency, rateDate])
+  @@map("exchange_rates")
 }
 
 model CallBatch {
@@ -455,4 +1085,233 @@ model CallBatchAttempt {
 
   @@index([jobId, attempt])
   @@map("call_batch_attempts")
+}
+
+/// Product-owned support ticket. Bitrix24 is an optional synchronization target,
+/// so a ticket remains fully usable when no external integration is configured.
+model SupportTicket {
+  id                       String   @id @default(cuid())
+  number                   String   @unique
+  requesterAccountId       String?
+  assigneeAccountId        String?
+  holdingId                String?
+  dealershipId             String?
+  requesterName            String?
+  requesterEmail           String?
+  requesterPhone           String?
+  requesterVerified        Boolean  @default(false)
+  publicAccessTokenHash    String?  @unique
+  channel                  String   @default("product") // "product" | "login" | "bitrix24"
+  category                 String
+  subcategory              String?
+  priority                 String   @default("P3") // "P1" | "P2" | "P3" | "P4"
+  status                   String   @default("new") // see support domain state machine
+  subject                  String?
+  escalationLevel          String?
+  escalationReason         String?
+  isEscalated              Boolean  @default(false)
+  firstMessageAt           DateTime @default(now())
+  firstResponseAt          DateTime?
+  waitingSince             DateTime?
+  waitingReminderSentAt    DateTime?
+  holdSince                DateTime?
+  resolvedAt               DateTime?
+  closedAt                 DateTime?
+  lastMessageAt            DateTime @default(now())
+  customerLastReadAt       DateTime?
+  supportLastReadAt        DateTime?
+  reopenCount              Int      @default(0)
+  slaFirstResponseMinutes  Int?
+  slaResolutionMinutes     Int?
+  slaFirstResponseBreachedAt DateTime?
+  slaResolutionBreachedAt  DateTime?
+  bitrixDealId             String?  @unique
+  bitrixContactId          String?
+  bitrixChatId             String?
+  bitrixSessionId          String?
+  syncStatus               String   @default("pending") // "pending" | "synced" | "failed" | "disabled"
+  lastSyncedAt             DateTime?
+  syncError                String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  requester    Account?  @relation("SupportTicketRequester", fields: [requesterAccountId], references: [id], onDelete: SetNull)
+  assignee     Account?  @relation("SupportTicketAssignee", fields: [assigneeAccountId], references: [id], onDelete: SetNull)
+  holding      Holding?  @relation(fields: [holdingId], references: [id], onDelete: SetNull)
+  dealership   Dealership? @relation(fields: [dealershipId], references: [id], onDelete: SetNull)
+  messages     SupportMessage[]
+  statusHistory SupportTicketStatusHistory[]
+  rating       SupportTicketRating?
+  outboxEvents SupportIntegrationOutbox[]
+
+  @@index([requesterAccountId, updatedAt])
+  @@index([assigneeAccountId, status, updatedAt])
+  @@index([holdingId, status, updatedAt])
+  @@index([dealershipId, status, updatedAt])
+  @@index([status, priority, updatedAt])
+  @@index([bitrixChatId])
+  @@index([bitrixContactId])
+  @@index([bitrixSessionId])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id                String   @id @default(cuid())
+  ticketId          String
+  authorAccountId   String?
+  authorType        String   // "customer" | "support" | "system"
+  source            String   @default("product") // "product" | "bitrix24" | "system"
+  visibility        String   @default("public") // "public" | "internal"
+  body              String
+  bitrixMessageId   String?  @unique
+  deliveryStatus    String   @default("pending") // "pending" | "sent" | "failed" | "received"
+  deliveryError     String?
+  sentAt            DateTime @default(now())
+  editedAt          DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  ticket      SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author      Account? @relation("SupportMessageAuthor", fields: [authorAccountId], references: [id], onDelete: SetNull)
+  attachments SupportMessageAttachment[]
+
+  @@index([ticketId, sentAt])
+  @@index([authorAccountId, sentAt])
+  @@index([deliveryStatus, createdAt])
+  @@map("support_messages")
+}
+
+model SupportMessageAttachment {
+  id           String   @id @default(cuid())
+  messageId    String
+  originalName String
+  mimeType     String
+  sizeBytes    Int
+  storageKey   String
+  createdAt    DateTime @default(now())
+
+  message SupportMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("support_message_attachments")
+}
+
+model SupportTicketStatusHistory {
+  id                 String   @id @default(cuid())
+  ticketId           String
+  changedByAccountId String?
+  fromStatus         String?
+  toStatus           String
+  source             String   @default("product") // "product" | "bitrix24" | "automation"
+  reason             String?
+  createdAt          DateTime @default(now())
+
+  ticket    SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  changedBy Account? @relation("SupportStatusChangedBy", fields: [changedByAccountId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+  @@index([toStatus, createdAt])
+  @@map("support_ticket_status_history")
+}
+
+model SupportTicketRating {
+  id              String   @id @default(cuid())
+  ticketId        String   @unique
+  authorAccountId String?
+  isSatisfied     Boolean
+  comment         String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author Account? @relation("SupportRatingAuthor", fields: [authorAccountId], references: [id], onDelete: SetNull)
+
+  @@index([authorAccountId, createdAt])
+  @@map("support_ticket_ratings")
+}
+
+/// Transactional outbox for a future Bitrix24 adapter. Product writes are committed
+/// first; synchronization can then retry without losing or duplicating events.
+model SupportIntegrationOutbox {
+  id             String   @id @default(cuid())
+  ticketId       String
+  eventType      String
+  payloadJson    String
+  deduplicationKey String? @unique
+  status         String   @default("pending") // "pending" | "processing" | "sent" | "failed"
+  attempts       Int      @default(0)
+  nextAttemptAt  DateTime @default(now())
+  processedAt    DateTime?
+  lastError      String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([ticketId, createdAt])
+  @@map("support_integration_outbox")
+}
+
+/// OAuth installation of the private Bitrix24 support application. Tokens are
+/// encrypted by the application before they reach this table.
+model SupportBitrixInstallation {
+  memberId                 String   @id
+  domain                   String
+  clientEndpoint           String
+  serverEndpoint           String
+  accessTokenEncrypted     String
+  refreshTokenEncrypted    String
+  accessTokenExpiresAt     DateTime
+  applicationTokenHash     String
+  scope                    String
+  status                   String   @default("active") // "active" | "error" | "disabled"
+  lastError                String?
+  installedAt              DateTime @default(now())
+  lastRefreshedAt          DateTime?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  @@index([status, updatedAt])
+  @@map("support_bitrix_installations")
+}
+
+/// Manual payments grant modules for a company. Amounts are stored in kopecks.
+model BillingPayment {
+  id            String          @id @default(cuid())
+  holdingId     String
+  amountKopecks Int
+  paidAt        DateTime
+  startsAt      DateTime
+  endsAt        DateTime?
+  calls         Boolean         @default(false)
+  trainer       Boolean         @default(false)
+  comment       String
+  status        String          @default("active")
+  version       Int             @default(1)
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  holding       Holding         @relation(fields: [holdingId], references: [id], onDelete: Restrict)
+  changes       BillingChange[]
+
+  @@index([holdingId, status, startsAt, endsAt])
+  @@map("billing_payments")
+}
+
+/// Immutable snapshots preserve payment and billing-setting edits and their authors.
+model BillingChange {
+  id         String          @id @default(cuid())
+  holdingId  String
+  paymentId  String?
+  actorId    String
+  actorName  String
+  action     String
+  beforeJson String?
+  afterJson  String
+  createdAt  DateTime        @default(now())
+  holding    Holding         @relation(fields: [holdingId], references: [id], onDelete: Restrict)
+  payment    BillingPayment? @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([holdingId, createdAt])
+  @@map("billing_changes")
 }

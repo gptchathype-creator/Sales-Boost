@@ -1,18 +1,33 @@
-import React, { useMemo, useState } from 'react';
-import { AISummaryBlock } from '../../../shared/ui/ai-summary-block/AISummaryBlock';
-import type { PlatformSummary, PlatformVoice } from '../../../shared/model/adminPanel';
-import type { TimeSeriesPoint, MockCompany, AuditItem } from '../../../shared/api/adminPanel';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router';
+import { BrutalCard } from '../../../shared/ui/brutal-card';
+import { AnsweredMissedDonut } from '../../../shared/ui/answered-missed-donut';
+import { AnswerRateByHour } from '../../../shared/ui/answer-rate-by-hour';
+import type { AdminTab } from '../../../entities/session/model/types';
+import { buildDealershipPath, buildUserEmployeePath, tabToPath } from '../../../shared/routing/adminRoutes';
+import { LetsIcon } from '../../../shared/ui/icons/LetsIcon';
+import {
+  fetchDashboardOverview,
+  fetchDealershipDirections,
+  fetchHoldings,
+  type DashboardOverview,
+  type DashboardEmployeeRatingRow,
+  type DealershipDirectionItem,
+  type HoldingItem,
+  type TimeSeriesPoint,
+} from '../../../shared/api/adminPanel';
+import { useGlobalHoldingFilter } from '../../../shared/lib/global-holding-filter/useGlobalHoldingFilter';
+import { HoldingSelectPicker } from '../../../shared/ui/filter-picker/HoldingSelectPicker';
+import { SingleSelectFilterPicker } from '../../../shared/ui/filter-picker/SingleSelectFilterPicker';
 
-const SECTION_GAP = 48;
+const SECTION_GAP = 10;
+type DashboardOwnershipFilter = 'all' | 'own' | 'franchised';
+type DashboardDirectionFilter = 'all' | string;
+/** Neutral chart ink — trend line, duration bars (not score-colored) */
+const TB_CHART_INK = 'var(--tb-ink)';
 
 type DashboardProps = {
-  summary: PlatformSummary | null;
-  voice: PlatformVoice | null;
   loading: boolean;
-  timeSeries?: TimeSeriesPoint[];
-  companies?: MockCompany[];
-  totalAudits?: number;
-  audits?: AuditItem[];
 };
 
 function scoreColorClass(score: number): 'sa-score-green' | 'sa-score-orange' | 'sa-score-red' {
@@ -27,9 +42,17 @@ function rateColorClass(rate: number): 'sa-rate-green' | 'sa-rate-orange' | 'sa-
   return 'sa-rate-red';
 }
 
-/** Strip common prefix "Автосалон " from salon names for compact display */
+/** Strip common prefix "Точка " from salon names for compact display */
 function shortName(name: string): string {
-  return name.replace(/^Автосалон\s+/i, '');
+  return name.replace(/^Точка\s+/i, '');
+}
+
+function formatCallDuration(seconds: number, compact = false): string {
+  const value = Math.max(0, Math.round(seconds));
+  if (value < 60) return `${value} с`;
+  const minutes = Math.floor(value / 60);
+  const rest = value % 60;
+  return compact ? `${minutes}:${String(rest).padStart(2, '0')}` : `${minutes} мин ${rest} с`;
 }
 
 function KPICard({
@@ -39,6 +62,9 @@ function KPICard({
   loading,
   noData,
   valueClass,
+  valueSuffix,
+  navigateTo,
+  onNavigate,
 }: {
   label: string;
   value: string | number;
@@ -46,20 +72,68 @@ function KPICard({
   loading: boolean;
   noData?: boolean;
   valueClass?: string;
+  valueSuffix?: string;
+  navigateTo?: AdminTab;
+  onNavigate?: (tab: AdminTab) => void;
 }) {
   const displayValue = noData ? 'Нет данных' : loading ? '—' : value;
   const isPlaceholder = loading || noData;
+  const isInteractive = Boolean(navigateTo && onNavigate);
+
+  const content = (
+    <>
+      <div className="sa-kpi-card-top">
+        <div className="sa-kpi-card-heading">{label}</div>
+        {isInteractive && (
+          <span className="sa-kpi-card-link-badge" aria-hidden>
+            <LetsIcon name="arrow-right-long" size={18} strokeWidth={1.5} />
+          </span>
+        )}
+      </div>
+      <div className="sa-kpi-card-spacer" aria-hidden />
+      <div className="sa-kpi-card-bottom">
+        {valueSuffix && !isPlaceholder ? (
+          <div className="sa-kpi-value-row">
+            <span className={`sa-kpi-value sa-kpi-value-large ${valueClass ?? ''}`}>{displayValue}</span>
+            <span className="sa-kpi-value-suffix">{valueSuffix}</span>
+          </div>
+        ) : (
+          <div className={`sa-kpi-value ${!isPlaceholder ? 'sa-kpi-value-large' : ''} ${valueClass ?? ''}`}>{displayValue}</div>
+        )}
+        {description && !isPlaceholder && <div className="sa-kpi-desc">{description}</div>}
+      </div>
+    </>
+  );
+
+  if (isInteractive) {
+    return (
+      <button
+        type="button"
+        className="sa-card sa-kpi-card sa-kpi-card-air sa-brutal-card sa-kpi-card-interactive"
+        onClick={() => onNavigate!(navigateTo!)}
+      >
+        {content}
+      </button>
+    );
+  }
+
   return (
-    <div className="sa-card sa-kpi-card">
-      <div className="sa-kpi-label">{label}</div>
-      <div className={`sa-kpi-value ${!isPlaceholder ? 'sa-kpi-value-large' : ''} ${valueClass ?? ''}`}>{displayValue}</div>
-      {description && !isPlaceholder && <div className="sa-kpi-desc">{description}</div>}
+    <div className="sa-card sa-kpi-card sa-kpi-card-air sa-brutal-card">
+      {content}
     </div>
   );
 }
 
 /* ─── Performance Trend Chart ─── */
-function PerformanceTrendChart({ points }: { points: TimeSeriesPoint[] }) {
+function PerformanceTrendChart({
+  points,
+  embedded = false,
+  ownershipFilter = 'all',
+}: {
+  points: TimeSeriesPoint[];
+  embedded?: boolean;
+  ownershipFilter?: DashboardOwnershipFilter;
+}) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (points.length === 0) {
@@ -72,17 +146,30 @@ function PerformanceTrendChart({ points }: { points: TimeSeriesPoint[] }) {
 
   const width = 560;
   const height = 260;
-  const padding = { top: 20, right: 20, bottom: 36, left: 44 };
+  const padding = { top: 20, right: 10, bottom: 36, left: 36 };
   const chartWidth = width - padding.left - padding.right;
   const chartHeight = height - padding.top - padding.bottom;
   const step = points.length <= 1 ? 0 : chartWidth / (points.length - 1);
   const xs = points.map((_, i) => padding.left + i * step);
-  const ys = points.map((p) => padding.top + chartHeight - (p.avgScore / 100) * chartHeight);
-  const pathD = points.map((_, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${ys[i]}`).join(' ');
+  const y = (value: number) => padding.top + chartHeight - (Math.max(0, Math.min(100, value)) / 100) * chartHeight;
+  const ownPathD = points.map((point, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${y(point.ownScore ?? point.avgScore)}`).join(' ');
+  const franchisePathD = points.map((point, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${y(point.franchiseScore ?? point.avgScore)}`).join(' ');
+  const hasTypedSeries = points.some((point) => (point.ownCount ?? 0) > 0 || (point.franchiseCount ?? 0) > 0);
+  const showOwn = ownershipFilter !== 'franchised';
+  const showFranchise = ownershipFilter !== 'own';
+  const ownColor = 'var(--tb-status-green)';
+  const franchiseColor = 'var(--tb-status-orange)';
 
   return (
     <div className="sa-chart-wrap">
-      <h3 className="sa-chart-title">Динамика эффективности</h3>
+      {!embedded && <h3 className="sa-chart-title">Динамика эффективности</h3>}
+      {(showOwn && showFranchise) && (
+        <div className="sa-chart-legend">
+          <span><i style={{ background: ownColor }} /> Свои салоны</span>
+          <span><i style={{ background: franchiseColor }} /> Салоны франчайзи</span>
+        </div>
+      )}
+      <div className="sa-chart-plot">
       <svg
         width="100%"
         height={height}
@@ -92,8 +179,8 @@ function PerformanceTrendChart({ points }: { points: TimeSeriesPoint[] }) {
       >
         <defs>
           <linearGradient id="trendFillGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--primary, #6366F1)" stopOpacity="0.18" />
-            <stop offset="100%" stopColor="var(--primary, #6366F1)" stopOpacity="0.02" />
+            <stop offset="0%" stopColor={ownColor} stopOpacity="0.12" />
+            <stop offset="100%" stopColor={ownColor} stopOpacity="0.02" />
           </linearGradient>
         </defs>
         {[0, 25, 50, 75, 100].map((v) => {
@@ -110,11 +197,18 @@ function PerformanceTrendChart({ points }: { points: TimeSeriesPoint[] }) {
             {p.date.slice(5)}
           </text>
         ))}
-        <path
-          d={`${pathD} L ${xs[xs.length - 1]} ${padding.top + chartHeight} L ${xs[0]} ${padding.top + chartHeight} Z`}
-          fill="url(#trendFillGrad)"
-        />
-        <path d={pathD} fill="none" stroke="var(--primary, #6366F1)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        {hasTypedSeries && showOwn && (
+          <path
+            d={`${ownPathD} L ${xs[xs.length - 1]} ${padding.top + chartHeight} L ${xs[0]} ${padding.top + chartHeight} Z`}
+            fill="url(#trendFillGrad)"
+          />
+        )}
+        {showOwn && (
+          <path d={ownPathD} fill="none" stroke={ownColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        )}
+        {showFranchise && (
+          <path d={franchisePathD} fill="none" stroke={franchiseColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        )}
         {points.map((_, i) => (
           <rect
             key={`hit-${i}`}
@@ -129,47 +223,79 @@ function PerformanceTrendChart({ points }: { points: TimeSeriesPoint[] }) {
         {hoverIdx !== null && (
           <line x1={xs[hoverIdx]} y1={padding.top} x2={xs[hoverIdx]} y2={padding.top + chartHeight} stroke="var(--sa-text-secondary)" strokeWidth="1" strokeDasharray="3" opacity="0.4" />
         )}
-        {points.map((p, i) => (
-          <circle
-            key={p.date}
-            cx={xs[i]}
-            cy={ys[i]}
-            r={hoverIdx === i ? 6 : 4}
-            fill={hoverIdx === i ? '#fff' : 'var(--primary, #6366F1)'}
-            stroke={hoverIdx === i ? 'var(--primary, #6366F1)' : 'none'}
-            strokeWidth={hoverIdx === i ? 2.5 : 0}
-            style={{ transition: 'r 0.15s ease, fill 0.15s ease', cursor: 'pointer' }}
-          />
-        ))}
-        {hoverIdx !== null && (() => {
-          const p = points[hoverIdx];
-          const tx = xs[hoverIdx];
-          const ty = ys[hoverIdx];
-          const tooltipW = 150;
-          const tooltipH = 62;
-          const tooltipX = Math.min(Math.max(tx - tooltipW / 2, 4), width - tooltipW - 4);
-          const tooltipY = ty - tooltipH - 14;
+        {points.map((p, i) => {
+          const ownScore = p.ownScore ?? p.avgScore;
+          const franchiseScore = p.franchiseScore ?? p.avgScore;
           return (
-            <g>
-              <rect x={tooltipX} y={tooltipY} width={tooltipW} height={tooltipH} rx="8" fill="#1F2937" opacity="0.92" />
-              <text x={tooltipX + 12} y={tooltipY + 18} fontSize="11" fill="#D1D5DB">Дата: {p.date}</text>
-              <text x={tooltipX + 12} y={tooltipY + 34} fontSize="11" fill="#F9FAFB" fontWeight="600">Средний балл: {p.avgScore.toFixed(1)}</text>
-              <text x={tooltipX + 12} y={tooltipY + 50} fontSize="11" fill="#D1D5DB">Проверок: {p.count}</text>
-            </g>
+            <React.Fragment key={p.date}>
+              {showOwn && (
+                <circle
+                  cx={xs[i]}
+                  cy={y(ownScore)}
+                  r={hoverIdx === i ? 5.5 : 4}
+                  fill={hoverIdx === i ? '#fff' : ownColor}
+                  stroke={ownColor}
+                  strokeWidth={hoverIdx === i ? 2.5 : 0}
+                  style={{ transition: 'r 0.15s ease, fill 0.15s ease', cursor: 'pointer' }}
+                />
+              )}
+              {showFranchise && (
+                <circle
+                  cx={xs[i]}
+                  cy={y(franchiseScore)}
+                  r={hoverIdx === i ? 5.5 : 4}
+                  fill={hoverIdx === i ? '#fff' : franchiseColor}
+                  stroke={franchiseColor}
+                  strokeWidth={hoverIdx === i ? 2.5 : 0}
+                  style={{ transition: 'r 0.15s ease, fill 0.15s ease', cursor: 'pointer' }}
+                />
+              )}
+            </React.Fragment>
           );
-        })()}
+        })}
       </svg>
+      {hoverIdx !== null && (() => {
+        const p = points[hoverIdx];
+        const tx = xs[hoverIdx];
+        const ownScore = p.ownScore ?? p.avgScore;
+        const franchiseScore = p.franchiseScore ?? p.avgScore;
+        const visibleScores = [
+          ...(showOwn ? [ownScore] : []),
+          ...(showFranchise ? [franchiseScore] : []),
+        ];
+        const ty = visibleScores.length ? Math.min(...visibleScores.map((score) => y(score))) : padding.top;
+        const leftPct = (tx / width) * 100;
+        const topPct = (ty / height) * 100;
+        const placeBelow = topPct < 28;
+        return (
+          <div
+            className={`sa-chart-hover-tooltip${placeBelow ? ' sa-chart-hover-tooltip-below' : ''}`}
+            style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+          >
+            <div className="sa-chart-hover-tooltip-row">Дата: {p.date}</div>
+            {showOwn && (
+              <div className="sa-chart-hover-tooltip-row is-strong">Свои: {ownScore.toFixed(1)} ({p.ownCount ?? p.count})</div>
+            )}
+            {showFranchise && (
+              <div className="sa-chart-hover-tooltip-row is-strong">Франчайзи: {franchiseScore.toFixed(1)} ({p.franchiseCount ?? p.count})</div>
+            )}
+          </div>
+        );
+      })()}
+      </div>
     </div>
   );
 }
 
-/* ─── Salon Table — short names (no "Автосалон" prefix) ─── */
+/* ─── Salon Table — short names (no "Точка" prefix) ─── */
 function SalonTable({
   rows,
   emptyLabel,
+  onOpenDealership,
 }: {
-  rows: { rank: number; name: string; avgScore: number; answerRate: number; totalAudits: string }[];
+  rows: { id: string; rank: number; name: string; avgScore: number; answerRate: number; totalAudits: string }[];
   emptyLabel: string;
+  onOpenDealership: (id: string) => void;
 }) {
   if (rows.length === 0) {
     return <div className="sa-table-empty">{emptyLabel}</div>;
@@ -180,15 +306,27 @@ function SalonTable({
         <thead>
           <tr>
             <th>#</th>
-            <th>Автосалон</th>
-            <th>Балл</th>
+            <th>Точка</th>
+            <th>AI-рейтинг</th>
             <th>Дозвон</th>
             <th>Проверки</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r) => (
-            <tr key={r.rank}>
+            <tr
+              key={r.id}
+              className="sa-row-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => onOpenDealership(r.id)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onOpenDealership(r.id);
+                }
+              }}
+            >
               <td>{r.rank}</td>
               <td>{shortName(r.name)}</td>
               <td><span className={scoreColorClass(r.avgScore)}>{r.avgScore.toFixed(1)}</span></td>
@@ -202,23 +340,67 @@ function SalonTable({
   );
 }
 
-/* ─── Average Answer Time — SVG bar chart with clamped tooltip ─── */
-function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number; totalCalls: number }[] }) {
+function EmployeeRatingTable({ rows, onOpenEmployee }: { rows: DashboardEmployeeRatingRow[]; onOpenEmployee: (id: string) => void }) {
+  if (rows.length === 0) {
+    return <div className="sa-table-empty">Нет сотрудников с рейтингом</div>;
+  }
+  return (
+    <div className="sa-table-wrap sa-table-in-card">
+      <table className="sa-table sa-table-colored">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Сотрудник</th>
+            <th className="sa-text-right">Проверки</th>
+            <th className="sa-text-right">AI-рейтинг</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((employee, index) => (
+            <tr
+              key={employee.id}
+              className="sa-row-clickable"
+              role="button"
+              tabIndex={0}
+              onClick={() => onOpenEmployee(employee.id)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onOpenEmployee(employee.id);
+                }
+              }}
+            >
+              <td>{index + 1}</td>
+              <td>{employee.name}</td>
+              <td className="sa-text-right">{employee.auditsCount}</td>
+              <td className="sa-text-right">
+                <span className={scoreColorClass(employee.aiRating)}>{employee.aiRating.toFixed(1)}</span>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* ─── Average Call Duration — SVG bar chart with clamped tooltip ─── */
+function AverageCallDurationChart({ data, embedded = false }: { data: { name: string; avgSec: number; totalCalls: number }[]; embedded?: boolean }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (!data || data.length === 0) {
     return (
       <div className="sa-chart-wrap">
-        <h3 className="sa-chart-title">Среднее время ответа</h3>
+        {!embedded && <h3 className="sa-chart-title">Средняя длительность звонка</h3>}
         <div className="sa-chart-empty">Нет данных за выбранный период</div>
       </div>
     );
   }
 
   const maxSec = Math.max(...data.map((d) => d.avgSec), 1);
-  const svgW = 540;
+  const svgW = 560;
   const svgH = 260;
-  const pad = { top: 24, right: 12, bottom: 48, left: 40 };
+  const pad = { top: 24, right: 10, bottom: 48, left: 36 };
   const chartW = svgW - pad.left - pad.right;
   const chartH = svgH - pad.top - pad.bottom;
   const barGap = 10;
@@ -231,7 +413,7 @@ function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number
 
   return (
     <div className="sa-chart-wrap">
-      <h3 className="sa-chart-title">Среднее время ответа</h3>
+      {!embedded && <h3 className="sa-chart-title">Средняя длительность звонка</h3>}
       <svg
         width="100%"
         height={svgH}
@@ -245,7 +427,7 @@ function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number
           return (
             <g key={v}>
               <line x1={pad.left} y1={y} x2={pad.left + chartW} y2={y} stroke="var(--sa-divider)" strokeWidth="1" strokeDasharray="4" />
-              <text x={pad.left - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--sa-text-secondary)">{v}с</text>
+              <text x={pad.left - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--sa-text-secondary)">{formatCallDuration(v, true)}</text>
             </g>
           );
         })}
@@ -266,13 +448,13 @@ function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number
                 width={barW}
                 height={barH}
                 rx={4}
-                fill={isHover ? '#4F46E5' : '#6366F1'}
-                opacity={isHover ? 1 : 0.85}
+                fill={TB_CHART_INK}
+                opacity={isHover ? 1 : 0.88}
                 style={{ transition: 'opacity 0.15s ease, fill 0.15s ease' }}
               />
               {isHover && (
                 <text x={x + barW / 2} y={y - 6} textAnchor="middle" fontSize="11" fill="var(--sa-text)" fontWeight="600">
-                  {d.avgSec}с
+                  {formatCallDuration(d.avgSec, true)}
                 </text>
               )}
               <text
@@ -293,10 +475,10 @@ function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number
                 const tooltipY = above >= 0 ? above : y + barH + 10;
                 return (
                   <g>
-                    <rect x={tooltipX} y={tooltipY} width={tooltipW} height={tooltipH} rx="8" fill="#1F2937" opacity="0.92" />
-                    <text x={tooltipX + 10} y={tooltipY + 16} fontSize="11" fill="#F9FAFB" fontWeight="600">{d.name}</text>
-                    <text x={tooltipX + 10} y={tooltipY + 32} fontSize="11" fill="#D1D5DB">Время: {d.avgSec} сек</text>
-                    <text x={tooltipX + 10} y={tooltipY + 46} fontSize="11" fill="#D1D5DB">Звонков: {d.totalCalls}</text>
+                    <rect x={tooltipX} y={tooltipY} width={tooltipW} height={tooltipH} rx="10" fill="var(--tb-ink)" />
+                    <text x={tooltipX + 10} y={tooltipY + 16} fontSize="11" fill="#F1F0EC" fontWeight="600">{d.name}</text>
+                    <text x={tooltipX + 10} y={tooltipY + 32} fontSize="11" fill="rgba(241, 240, 236, 0.78)">Длительность: {formatCallDuration(d.avgSec)}</text>
+                    <text x={tooltipX + 10} y={tooltipY + 46} fontSize="11" fill="rgba(241, 240, 236, 0.78)">Звонков: {d.totalCalls}</text>
                   </g>
                 );
               })()}
@@ -308,275 +490,196 @@ function AverageAnswerTimeChart({ data }: { data: { name: string; avgSec: number
   );
 }
 
-/* ─── Answer Rate by Hour — 12 per row, 2 rows, gray for closed hours ─── */
-const CLOSED_HOURS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23]);
-
-function AnswerRateByHour({ hourly }: { hourly: number[] }) {
-  const [hoverHour, setHoverHour] = useState<number | null>(null);
-  const callsPerHour = useMemo(
-    () => hourly.map((pct, h) => CLOSED_HOURS.has(h) ? 0 : Math.round(pct * 0.6 + 3)),
-    [hourly]
-  );
-
-  if (!hourly || hourly.length === 0) {
-    return (
-      <div className="sa-chart-wrap">
-        <h3 className="sa-chart-title">Дозвон по часам</h3>
-        <div className="sa-heatmap-empty">Нет данных за выбранный период</div>
-      </div>
-    );
-  }
-
-  const workingHours = hourly.filter((_, h) => !CLOSED_HOURS.has(h));
-  const maxVal = Math.max(...workingHours, 1);
-
-  return (
-    <div className="sa-chart-wrap sa-heatmap-fill">
-      <h3 className="sa-chart-title">Дозвон по часам</h3>
-      <div className="sa-heatmap-grid-12" onMouseLeave={() => setHoverHour(null)}>
-        {hourly.slice(0, 24).map((pct, hour) => {
-          const isClosed = CLOSED_HOURS.has(hour);
-          const opacity = isClosed ? 0 : 0.15 + (pct / maxVal) * 0.85;
-          const bg = isClosed
-            ? 'rgba(17, 24, 39, 0.05)'
-            : `rgba(34, 197, 94, ${opacity})`;
-          return (
-            <div
-              key={hour}
-              className={`sa-heatmap-cell ${hoverHour === hour ? 'sa-heatmap-cell-hover' : ''} ${isClosed ? 'sa-heatmap-closed' : ''}`}
-              style={{ backgroundColor: bg }}
-              onMouseEnter={() => setHoverHour(hour)}
-            >
-              <span className="sa-heatmap-label">{hour}</span>
-              {hoverHour === hour && (
-                <div className="sa-heatmap-tooltip">
-                  <div>Час: {hour}:00</div>
-                  {isClosed ? (
-                    <div>Салон закрыт</div>
-                  ) : (
-                    <>
-                      <div>Дозвон: {pct.toFixed(0)}%</div>
-                      <div>Звонков: {callsPerHour[hour]}</div>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-/* ─── Answered vs Missed Donut ─── */
-function AnsweredMissedDonut({ rate, totalCalls }: { rate: number; totalCalls: number }) {
-  const [hover, setHover] = useState<'answered' | 'missed' | null>(null);
-  const answered = Math.round((rate / 100) * totalCalls);
-  const missed = totalCalls - answered;
-
-  return (
-    <div className="sa-donut-section">
-      <h3 className="sa-chart-title">Принятые и пропущенные</h3>
-      <div className="sa-donut-wrap-v2">
-        <div
-          className="sa-donut-v2"
-          onMouseEnter={() => setHover('answered')}
-          onMouseLeave={() => setHover(null)}
-        >
-          <svg viewBox="0 0 120 120" className="sa-donut-svg">
-            <circle cx="60" cy="60" r="52" fill="none" stroke="#FEE2E2" strokeWidth="14" />
-            <circle
-              cx="60" cy="60" r="52"
-              fill="none"
-              stroke={hover === 'missed' ? '#F87171' : '#34D399'}
-              strokeWidth="14"
-              strokeDasharray={`${(rate / 100) * 326.73} 326.73`}
-              strokeLinecap="round"
-              transform="rotate(-90 60 60)"
-              style={{ transition: 'stroke 0.2s ease' }}
-            />
-          </svg>
-          <div className="sa-donut-center">
-            <span className="sa-donut-center-num">{rate.toFixed(0)}%</span>
-            <span className="sa-donut-center-label">Дозвон</span>
-          </div>
-          {hover && (
-            <div className="sa-donut-tooltip">
-              <div>Принятые: {answered}</div>
-              <div>Пропущенные: {missed}</div>
-              <div>Всего: {totalCalls}</div>
-            </div>
-          )}
-        </div>
-        <div className="sa-donut-legend-v2">
-          <div className="sa-donut-legend-item">
-            <span className="sa-dot sa-dot-answered" />
-            Принятые {rate.toFixed(0)}%
-          </div>
-          <div className="sa-donut-legend-item">
-            <span className="sa-dot sa-dot-missed-v2" />
-            Пропущенные {(100 - rate).toFixed(0)}%
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ─── Mock data — short names (just the salon name, no "Автосалон" prefix for bar labels) ─── */
-const MOCK_SALON_NAMES = [
-  'Автосалон Центральный', 'Автосалон Север', 'Автосалон Юг', 'Автосалон Запад',
-  'Автосалон Восток', 'Автосалон Премиум', 'Автосалон Сити', 'Автосалон Плюс',
-  'Автосалон Драйв', 'Автосалон Мега',
-];
-
-const FALLBACK_ANSWER_TIME = MOCK_SALON_NAMES.slice(0, 8).map((name, i) => ({
-  name,
-  avgSec: [18, 25, 14, 32, 22, 42, 9, 36][i] ?? 20,
-  totalCalls: 8 + (i % 12),
-}));
-
-const MOCK_ANSWER_RATE = 68;
-const MOCK_TOTAL_CALLS = 42;
-const MOCK_HOURLY = [
-  0, 0, 0, 0, 0, 0, 0, 0,
-  55, 72, 78, 82, 85, 88, 80, 75, 70, 65, 58, 52, 48,
-  0, 0, 0,
-];
-const MOCK_TREND_SCORES = [52, 58, 55, 65, 72, 68, 75];
-const MOCK_TOTAL_AUDITS = 147;
-const MOCK_AVG_SCORE = 67;
-
-function getFallbackTrendPoints(): TimeSeriesPoint[] {
-  const today = new Date();
-  return MOCK_TREND_SCORES.map((avgScore, i) => {
-    const d = new Date(today);
-    d.setDate(d.getDate() - (6 - i));
-    return { date: d.toISOString().slice(0, 10), avgScore, count: 4 + (i % 4) };
-  });
-}
-
-function hasTrendVariation(points: TimeSeriesPoint[]): boolean {
-  if (points.length <= 1) return false;
-  const scores = points.map((p) => p.avgScore);
-  return Math.max(...scores) - Math.min(...scores) > 1;
-}
-
-function useMockData(loading: boolean, companies: MockCompany[], timeSeries: TimeSeriesPoint[], voice: PlatformVoice | null) {
-  return useMemo(() => {
-    const useMockCompanies = loading || companies.length === 0;
-    const hasRealCalls = (voice?.totalCalls ?? 0) > 0;
-    const realCallMeaningful = hasRealCalls && (voice?.answeredPercent ?? 0) > 0 && (voice?.answeredPercent ?? 0) < 100;
-    const useMockCallData = !realCallMeaningful;
-    const seriesEmptyOrFlat = timeSeries.length === 0 || timeSeries.every((p) => p.avgScore === 0);
-    const useMockSeries = loading || seriesEmptyOrFlat;
-
-    const mockSalons: MockCompany[] = useMockCompanies
-      ? MOCK_SALON_NAMES.slice(0, 10).map((name, i) => ({
-          id: `mock-${i}`,
-          name,
-          autodealers: 2 + (i % 4),
-          avgAiScore: 45 + ((i * 11 + 7) % 48),
-          answerRate: 55 + ((i * 7 + 13) % 41),
-          lastAudit: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10),
-          trend: i % 3 === 0 ? 1 : i % 3 === 1 ? -1 : 0,
-        }))
-      : companies;
-
-    const today = new Date();
-    const mockTimeSeries: TimeSeriesPoint[] = useMockSeries
-      ? MOCK_TREND_SCORES.map((avgScore, i) => {
-          const d = new Date(today);
-          d.setDate(d.getDate() - (6 - i));
-          return { date: d.toISOString().slice(0, 10), avgScore, count: 4 + (i % 4) };
-        })
-      : timeSeries;
-
-    const answerRate = useMockCallData ? MOCK_ANSWER_RATE : (voice?.answeredPercent ?? 0);
-    const totalCalls = useMockCallData ? MOCK_TOTAL_CALLS : (voice?.totalCalls ?? 0);
-    const hourly = MOCK_HOURLY;
-
-    const answerTimeByCompany = mockSalons.slice(0, 8).map((c, i) => ({
-      name: c.name,
-      avgSec: [18, 25, 14, 32, 22, 42, 9, 36][i] ?? 20 + (i % 15),
-      totalCalls: 8 + (i % 12),
-    }));
-
-    return { salons: mockSalons, timeSeries: mockTimeSeries, answerRate, totalCalls, hourly, answerTimeByCompany };
-  }, [loading, companies, timeSeries, voice]);
-}
-
 /* ─── Main Dashboard ─── */
-export function Dashboard({
-  summary,
-  voice,
-  loading,
-  timeSeries = [],
-  companies = [],
-  totalAudits: totalAuditsProp = 0,
-  audits = [],
-}: DashboardProps) {
-  const { salons: displaySalons, timeSeries: displayTimeSeries, answerRate, totalCalls, hourly, answerTimeByCompany } = useMockData(
-    loading, companies, timeSeries, voice ?? null
+export function Dashboard({ loading }: DashboardProps) {
+  const navigate = useNavigate();
+  const handleKpiNavigate = (tab: AdminTab) => navigate(tabToPath(tab));
+  const [overview, setOverview] = useState<DashboardOverview | null>(null);
+  const [holdings, setHoldings] = useState<HoldingItem[]>([]);
+  const [holdingsLoading, setHoldingsLoading] = useState(true);
+  const [dashboardLoading, setDashboardLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [selectedHoldingId, setSelectedHoldingId] = useGlobalHoldingFilter(holdings, !holdingsLoading);
+  const [directionOptions, setDirectionOptions] = useState<DealershipDirectionItem[]>([]);
+  const [directionFilter, setDirectionFilter] = useState<DashboardDirectionFilter>('all');
+  const [ownershipFilter, setOwnershipFilter] = useState<DashboardOwnershipFilter>('all');
+
+  const directionSelectOptions = useMemo(
+    () => [
+      { value: 'all' as const, label: 'Все направления' },
+      ...directionOptions.map((direction) => ({ value: direction.id, label: direction.name })),
+    ],
+    [directionOptions],
   );
 
-  const realAvgScore = summary?.avgScore ?? 0;
-  const realTotalAudits = totalAuditsProp ?? (summary?.totalAttempts ?? 0) + (voice?.totalCalls ?? 0);
+  const ownershipSelectOptions = useMemo(
+    () => [
+      { value: 'all' as const, label: 'Все' },
+      { value: 'own' as const, label: 'Свои' },
+      { value: 'franchised' as const, label: 'Франшиза' },
+    ],
+    [],
+  );
 
-  const platformAvgScore = realAvgScore > 0 ? realAvgScore : MOCK_AVG_SCORE;
-  const totalAudits = realTotalAudits > 0 ? realTotalAudits : MOCK_TOTAL_AUDITS;
-  const totalSalons = displaySalons.length;
-  const totalEmployees = displaySalons.reduce((s, c) => s + (c.autodealers ?? 0), 0) || 0;
-  const hasAuditData = totalAudits > 0 || displayTimeSeries.length > 0;
+  useEffect(() => {
+    let cancelled = false;
+    setHoldingsLoading(true);
+    fetchHoldings({ status: 'active' })
+      .then((items) => {
+        if (!cancelled) setHoldings(items);
+      })
+      .catch(() => {
+        if (!cancelled) setHoldings([]);
+      })
+      .finally(() => {
+        if (!cancelled) setHoldingsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const salonAuditCount: Record<string, number> = {};
-  audits.forEach((a) => {
-    salonAuditCount[a.company] = (salonAuditCount[a.company] ?? 0) + 1;
-  });
-  displaySalons.forEach((c, i) => {
-    if (salonAuditCount[c.name] == null) {
-      salonAuditCount[c.name] = 5 + ((i * 3 + 7) % 20);
+  useEffect(() => {
+    if (holdingsLoading || !selectedHoldingId) {
+      setDirectionOptions([]);
+      setDirectionFilter('all');
+      return;
     }
-  });
+    let cancelled = false;
+    fetchDealershipDirections({ holdingId: selectedHoldingId, active: true })
+      .then((items) => {
+        if (cancelled) return;
+        setDirectionOptions(items);
+        setDirectionFilter((current) => (
+          current === 'all' || items.some((item) => item.id === current) ? current : 'all'
+        ));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDirectionOptions([]);
+          setDirectionFilter('all');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [holdingsLoading, selectedHoldingId]);
 
-  const topSalons = [...displaySalons]
-    .sort((a, b) => b.avgAiScore - a.avgAiScore)
-    .slice(0, 5)
+  useEffect(() => {
+    setOwnershipFilter('all');
+  }, [selectedHoldingId]);
+
+  useEffect(() => {
+    if (holdingsLoading) return;
+    if (!selectedHoldingId) {
+      setOverview(null);
+      setDashboardError(null);
+      setDashboardLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDashboardLoading(true);
+    setDashboardError(null);
+    fetchDashboardOverview({
+      holdingId: selectedHoldingId,
+      directionId: directionFilter === 'all' ? null : directionFilter,
+      dealershipType: ownershipFilter === 'all' ? null : ownershipFilter,
+    })
+      .then((next) => {
+        if (!cancelled) setOverview(next);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOverview(null);
+          setDashboardError('Не удалось загрузить данные дашборда.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDashboardLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [holdingsLoading, selectedHoldingId, directionFilter, ownershipFilter]);
+
+  const isLoading = loading || holdingsLoading || dashboardLoading;
+  const platformAvgScore = overview?.avgScore ?? 0;
+  const totalAudits = overview?.totalAudits ?? 0;
+  const totalSalons = overview?.totalDealerships ?? 0;
+  const totalEmployees = overview?.totalEmployees ?? 0;
+  const answerRate = overview?.answerRate ?? 0;
+  const totalCalls = overview?.totalCalls ?? 0;
+  const displayTimeSeries = overview?.timeSeries ?? [];
+  const hourly = overview?.hourlyAnswerRate ?? [];
+  const callDurationByCompany = overview?.callDurationByCompany ?? [];
+
+  const topSalons = (overview?.topDealerships ?? [])
     .map((c, i) => ({
+      id: c.id,
       rank: i + 1,
       name: c.name,
       avgScore: c.avgAiScore,
       answerRate: c.answerRate,
-      totalAudits: String(salonAuditCount[c.name] ?? '—'),
+      totalAudits: String(c.totalAudits),
     }));
 
-  const worstSalons = [...displaySalons]
-    .sort((a, b) => a.avgAiScore - b.avgAiScore)
-    .slice(0, 5)
+  const worstSalons = (overview?.lowDealerships ?? [])
     .map((c, i) => ({
+      id: c.id,
       rank: i + 1,
       name: c.name,
       avgScore: c.avgAiScore,
       answerRate: c.answerRate,
-      totalAudits: String(salonAuditCount[c.name] ?? '—'),
+      totalAudits: String(c.totalAudits),
     }));
 
-  const topWeakness = summary?.topWeaknesses?.[0];
-  const badgePrimaryLabel = 'Частая ошибка';
-  const badgePrimaryValue = topWeakness
-    ? `${topWeakness.weakness} (${topWeakness.count})`
-    : 'Отсутствие следующего шага (42%)';
-  const badgeSecondaryLabel = 'Зона риска';
-  const badgeSecondaryValue = 'Вечерняя смена';
 
-  const aiBody =
-    'Анализ показывает системные слабости в выявлении потребностей у 42% автосалонов. Среднее время ответа выросло на 12% за месяц. Рекомендуется провести переобучение менеджеров.';
+  const dashboardHeader = (
+    <div className="sa-page-header sa-dashboard-page-header" style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap', marginBottom: 12 }}>
+      <div>
+        <h1 className="sa-page-title" style={{ marginBottom: 6 }}>Дашборд</h1>
+      </div>
+      <div className="sa-dashboard-header-filters">
+        <div className="sa-tag-filter-picker-wrap">
+          <HoldingSelectPicker
+            holdings={holdings}
+            value={selectedHoldingId}
+            onChange={setSelectedHoldingId}
+            disabled={holdingsLoading || holdings.length === 0}
+            loading={holdingsLoading}
+            compact
+          />
+        </div>
+        {selectedHoldingId && directionSelectOptions.length > 1 && (
+          <div className="sa-tag-filter-picker-wrap">
+            <SingleSelectFilterPicker
+              options={directionSelectOptions}
+              value={directionFilter}
+              onChange={setDirectionFilter}
+              placeholder="Направление"
+              compact
+            />
+          </div>
+        )}
+        {selectedHoldingId && (
+          <div className="sa-tag-filter-picker-wrap">
+            <SingleSelectFilterPicker
+              options={ownershipSelectOptions}
+              value={ownershipFilter}
+              onChange={setOwnershipFilter}
+              placeholder="Тип точки"
+              compact
+            />
+          </div>
+        )}
+      </div>
+    </div>
+  );
 
-  if (!loading && !hasAuditData && totalSalons === 0) {
+  if (!isLoading && !dashboardError && !overview) {
     return (
       <div className="sa-dashboard-root">
-        <h1 className="sa-page-title">Дашборд</h1>
+        {dashboardHeader}
         <div className="sa-empty-state">
           <p>Нет данных за выбранный период</p>
         </div>
@@ -588,70 +691,104 @@ export function Dashboard({
 
   return (
     <div className="sa-dashboard-root">
-      <h1 className="sa-page-title">Дашборд</h1>
+      {dashboardHeader}
 
-      <section className="sa-section" style={{ marginBottom: SECTION_GAP }}>
+      <section className="sa-section sa-section-metrics" style={{ marginBottom: SECTION_GAP }}>
         <h2 className="sa-section-title">Ключевые метрики</h2>
         <div className="sa-kpi-grid">
-          <KPICard label="Автосалоны" value={totalSalons} loading={loading} noData={!loading && totalSalons === 0} description="Салоны холдинга" />
-          <KPICard label="Сотрудники" value={totalEmployees} loading={loading} noData={!loading && totalEmployees === 0} description="Менеджеры на точках" />
-          <KPICard label="Проверки" value={totalAudits} description="Тесты, тренировки и звонки" loading={loading} />
           <KPICard
-            label="Оценка качества"
-            value={loading ? '—' : String(scoreInt)}
-            description="Средний балл по всем проверкам (0–100)"
-            loading={loading}
-            valueClass={!loading ? scoreColorClass(platformAvgScore) : ''}
+            label="Рейтинг"
+            value={isLoading ? '—' : String(scoreInt)}
+            valueSuffix="из 100"
+            description="Среднее по всем проверкам"
+            loading={isLoading}
+            valueClass={!isLoading ? scoreColorClass(platformAvgScore) : ''}
+            navigateTo="analytics"
+            onNavigate={handleKpiNavigate}
+          />
+          <KPICard
+            label="Точки"
+            value={totalSalons}
+            loading={isLoading}
+            noData={!isLoading && totalSalons === 0}
+            description="Точки компании"
+            navigateTo="companies"
+            onNavigate={handleKpiNavigate}
+          />
+          <KPICard
+            label="Сотрудники"
+            value={totalEmployees}
+            loading={isLoading}
+            noData={!isLoading && totalEmployees === 0}
+            description="Менеджеры на точках"
+            navigateTo="users"
+            onNavigate={handleKpiNavigate}
+          />
+          <KPICard
+            label="Проверки"
+            value={totalAudits}
+            description="Тесты, тренировки и звонки"
+            loading={isLoading}
+            navigateTo="audits"
+            onNavigate={handleKpiNavigate}
           />
           <KPICard
             label="Дозвон"
-            value={loading ? '—' : `${answerRate.toFixed(1)}%`}
+            value={isLoading ? '—' : `${answerRate.toFixed(1)}%`}
             description="Доля принятых звонков"
-            loading={loading}
-            valueClass={!loading ? rateColorClass(answerRate) : ''}
+            loading={isLoading}
+            valueClass={!isLoading ? rateColorClass(answerRate) : ''}
           />
         </div>
       </section>
 
-      <section className="sa-section" style={{ marginBottom: SECTION_GAP }}>
-        <AISummaryBlock
-          title="AI Резюме"
-          body={aiBody}
-          badgePrimaryLabel={badgePrimaryLabel}
-          badgePrimaryValue={badgePrimaryValue}
-          badgeSecondaryLabel={badgeSecondaryLabel}
-          badgeSecondaryValue={badgeSecondaryValue}
-        />
-      </section>
-
-      <section className="sa-section" style={{ marginBottom: SECTION_GAP }}>
+      <section className="sa-section sa-section-analytics" style={{ marginBottom: SECTION_GAP }}>
         <h2 className="sa-section-title">Аналитика</h2>
         <div className="sa-dashboard-grid">
-          <div className="sa-card sa-grid-card sa-chart-equal">
-            <PerformanceTrendChart points={displayTimeSeries.length > 0 && hasTrendVariation(displayTimeSeries) ? displayTimeSeries : getFallbackTrendPoints()} />
-          </div>
-          <div className="sa-card sa-grid-card sa-chart-equal">
-            <AnswerRateByHour hourly={hourly?.length === 24 ? hourly : MOCK_HOURLY} />
-          </div>
-
-          <div className="sa-card sa-grid-card">
-            <h3 className="sa-card-heading">Лучшие автосалоны</h3>
-            <SalonTable rows={topSalons} emptyLabel="Нет данных" />
-          </div>
-          <div className="sa-card sa-grid-card">
-            <h3 className="sa-card-heading">Автосалоны с низким результатом</h3>
-            <SalonTable rows={worstSalons} emptyLabel="Нет данных" />
-          </div>
-
-          <div className="sa-card sa-grid-card sa-donut-card">
+          <BrutalCard title="Принятые и пропущенные" className="sa-grid-card sa-donut-card">
             <AnsweredMissedDonut
-              rate={totalCalls > 0 && answerRate > 0 && answerRate < 100 ? answerRate : MOCK_ANSWER_RATE}
-              totalCalls={totalCalls > 0 && answerRate > 0 && answerRate < 100 ? totalCalls : MOCK_TOTAL_CALLS}
+              rate={totalCalls > 0 ? answerRate : 0}
+              totalCalls={totalCalls}
+              embedded
             />
-          </div>
-          <div className="sa-card sa-grid-card">
-            <AverageAnswerTimeChart data={answerTimeByCompany?.length ? answerTimeByCompany : FALLBACK_ANSWER_TIME} />
-          </div>
+          </BrutalCard>
+          <BrutalCard title="Динамика эффективности" className="sa-grid-card sa-chart-equal">
+            <PerformanceTrendChart points={displayTimeSeries} embedded ownershipFilter={ownershipFilter} />
+          </BrutalCard>
+
+          <BrutalCard title="Лучшие точки" className="sa-grid-card">
+            <SalonTable
+              rows={topSalons}
+              emptyLabel="Нет данных"
+              onOpenDealership={(id) => navigate(buildDealershipPath(id))}
+            />
+          </BrutalCard>
+          <BrutalCard title="Точки с низким результатом" className="sa-grid-card">
+            <SalonTable
+              rows={worstSalons}
+              emptyLabel="Нет данных"
+              onOpenDealership={(id) => navigate(buildDealershipPath(id))}
+            />
+          </BrutalCard>
+
+          <BrutalCard title="Дозвон по часам" className="sa-grid-card sa-chart-equal">
+            <AnswerRateByHour hourly={hourly.length === 24 ? hourly : []} embedded />
+          </BrutalCard>
+          <BrutalCard title="Средняя длительность звонка" className="sa-grid-card sa-chart-equal">
+            <AverageCallDurationChart data={callDurationByCompany} embedded />
+          </BrutalCard>
+        </div>
+      </section>
+
+      <section className="sa-section sa-section-employee-ratings">
+        <h2 className="sa-section-title">Рейтинг сотрудников</h2>
+        <div className="sa-dashboard-grid">
+          <BrutalCard title="ТОП-10 самых эффективных" className="sa-grid-card">
+            <EmployeeRatingTable rows={overview?.topEmployees ?? []} onOpenEmployee={(id) => navigate(buildUserEmployeePath(id))} />
+          </BrutalCard>
+          <BrutalCard title="ТОП-10 самых провальных" className="sa-grid-card">
+            <EmployeeRatingTable rows={overview?.lowEmployees ?? []} onOpenEmployee={(id) => navigate(buildUserEmployeePath(id))} />
+          </BrutalCard>
         </div>
       </section>
     </div>

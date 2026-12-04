@@ -1,4 +1,5 @@
 import { clearStoredAuth, readStoredAuth } from '../lib/storage';
+import { readCurrentStoredRole } from '../lib/roleStorage';
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const stored = readStoredAuth();
@@ -6,13 +7,19 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
   if (stored?.token) {
     headers.set('Authorization', `Bearer ${stored.token}`);
   }
+  const currentRole = readCurrentStoredRole();
+  if (currentRole) {
+    headers.set('X-Admin-Role', currentRole);
+  }
 
   const response = await fetch(input, {
     ...init,
     headers,
   });
 
-  if (response.status === 401) {
+  // An old request must not clear a different session opened in the meantime.
+  const sameSession = Boolean(stored?.token && readStoredAuth()?.token === stored.token);
+  if (response.status === 401 && sameSession) {
     clearStoredAuth();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('auth:unauthorized'));

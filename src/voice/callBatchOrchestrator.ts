@@ -1,8 +1,13 @@
+import { reportError } from '../monitoring/reportError';
+import { assertDealershipModule, BillingAccessError } from '../billing/access';
 import { prisma } from '../db';
-import { addCall, setVoxSessionId } from './callHistory';
+import { addCall, getRecordByCallId, setVoxSessionId, type TranscriptTurn } from './callHistory';
 import { startVoiceCall, type VoiceCallScenario } from './startVoiceCall';
 import type { VoxWebhookPayload } from './voiceCallSession';
 import { listDealershipCallTargets } from './dealershipCallSource';
+import { isUnavailableCallOutcome, resolveVoxCallOutcome } from './voxCallOutcome';
+import { assessCallReportEligibility } from './callReportEligibility';
+import { sanitizeTranscriptTurns } from './transcriptSanitizer';
 
 type BatchStatus = 'running' | 'paused' | 'cancelled' | 'completed';
 type JobStatus = 'queued' | 'dialing' | 'in_progress' | 'retry_wait' | 'completed' | 'failed' | 'cancelled';
@@ -58,22 +63,6 @@ function retryDelayMs(attempt: number): number {
   if (attempt <= 1) return 30_000;
   if (attempt === 2) return 90_000;
   return 240_000;
-}
-
-function normalizeWebhookOutcome(event: string | undefined): string {
-  if (!event) return 'disconnected';
-  const normalizedEvent = String(event).trim().toLowerCase();
-  if (normalizedEvent === 'busy' || normalizedEvent === 'no_answer' || normalizedEvent === 'failed') return normalizedEvent;
-  if (
-    normalizedEvent === 'disconnected' ||
-    normalizedEvent === 'hangup' ||
-    normalizedEvent === 'disconnect' ||
-    normalizedEvent === 'completed' ||
-    normalizedEvent === 'ended'
-  ) {
-    return 'disconnected';
-  }
-  return 'disconnected';
 }
 
 function asAuditIdFromVoiceSession(sessionId: number): string {
@@ -266,6 +255,15 @@ async function dispatchOneJob(batchId: string, scenario: VoiceCallScenario): Pro
   const fresh = await prisma.callBatchJob.findUnique({ where: { id: job.id } });
   if (!fresh) return false;
 
+  try {
+    await assertDealershipModule(fresh.dealershipId, 'calls');
+  } catch (error) {
+    if (!(error instanceof BillingAccessError)) throw error;
+    await prisma.callBatchJob.update({ where: { id: fresh.id }, data: { status: 'failed', lastError: error.message, endedAt: now() } });
+    await recomputeBatchCounters(batchId);
+    return true;
+  }
+
   nextDispatchAtByBatch.set(batchId, Date.now() + Math.max(100, batch.startIntervalMs));
 
   const runtime = batchRuntimeConfig.get(batchId);
@@ -335,14 +333,6 @@ async function processTick(): Promise<void> {
   if (tickInFlight) return;
   tickInFlight = true;
   try {
-    await prisma.callBatchJob.updateMany({
-      where: {
-        status: 'retry_wait',
-        nextRunAt: { lte: now() },
-      },
-      data: { status: 'queued' },
-    });
-
     await maybeCreateAutoDailyBatch();
 
     await reapStuckInProgressJobs();
@@ -357,13 +347,15 @@ async function processTick(): Promise<void> {
       // Try to dispatch several jobs per tick for this batch.
       // The internal cadence check ensures we do not exceed startIntervalMs.
       for (let i = 0; i < 10; i += 1) {
+        // dispatchOneJob already treats a due retry_wait job as dispatchable
+        // and atomically moves it to dialing. Avoid a database-wide UPDATE on
+        // every one-second tick when there is usually nothing to change.
         const dispatched = await dispatchOneJob(b.id, scenario);
         if (!dispatched) break;
       }
-      await recomputeBatchCounters(b.id);
     }
   } catch (err) {
-    console.error('[call-batch] tick error:', err instanceof Error ? err.message : err);
+    reportError(err, { task: '[call-batch] tick error' });
   } finally {
     tickInFlight = false;
   }
@@ -450,7 +442,7 @@ export function startCallBatchOrchestrator(): void {
   if (timer) return;
   timer = setInterval(() => {
     processTick().catch((err) => {
-      console.error('[call-batch] background tick failed:', err instanceof Error ? err.message : err);
+      reportError(err, { task: '[call-batch] background tick failed' });
     });
   }, TICK_MS);
 }
@@ -745,7 +737,48 @@ export async function onVoxBatchWebhook(payload: VoxWebhookPayload): Promise<voi
 
   if (attempt.status === 'ended') return;
 
-  const outcome = normalizeWebhookOutcome(payload.event);
+  const [session, memoryRecord] = await Promise.all([
+    prisma.voiceCallSession.findUnique({
+      where: { callId },
+      select: { connectedAt: true, transcriptJson: true },
+    }),
+    Promise.resolve(getRecordByCallId(callId)),
+  ]);
+  const payloadTranscriptTurns = Array.isArray(payload.transcript) ? payload.transcript.length : 0;
+  const storedTranscriptTurns = session?.transcriptJson
+    ? (() => {
+        try {
+          const parsed = JSON.parse(session.transcriptJson);
+          return Array.isArray(parsed) ? parsed.length : 0;
+        } catch {
+          return 0;
+        }
+      })()
+    : 0;
+  let outcome = resolveVoxCallOutcome(payload.event, {
+    connected: session?.connectedAt != null || memoryRecord?.connectedAt != null,
+    transcriptTurns: Math.max(payloadTranscriptTurns, storedTranscriptTurns, memoryRecord?.transcript.length ?? 0),
+    reason: payload.details?.reason,
+    code: payload.details?.code,
+  });
+  if (!isUnavailableCallOutcome(outcome)) {
+    let storedTranscript: unknown[] = [];
+    try {
+      const parsed = JSON.parse(session?.transcriptJson ?? '[]');
+      if (Array.isArray(parsed)) storedTranscript = parsed;
+    } catch { /* A missing transcript does not prove a missed call. */ }
+    const transcript = [payload.transcript, memoryRecord?.transcript, storedTranscript]
+      .filter(Array.isArray)
+      .map((turns) => sanitizeTranscriptTurns(turns.flatMap((turn: unknown): TranscriptTurn[] => {
+        if (!turn || typeof turn !== 'object') return [];
+        const { role, text } = turn as { role?: unknown; text?: unknown };
+        return (role === 'manager' || role === 'client') && typeof text === 'string'
+          ? [{ role, text }] : [];
+      })))
+      .sort((a, b) => b.length - a.length)[0] ?? [];
+    const eligibility = assessCallReportEligibility(transcript);
+    if (!eligibility.eligible && eligibility.outcome) outcome = eligibility.outcome;
+  }
   await prisma.callBatchAttempt.update({
     where: { id: attempt.id },
     data: {
@@ -773,9 +806,7 @@ export async function onVoxBatchWebhook(payload: VoxWebhookPayload): Promise<voi
       },
     });
   } else {
-    const finalStatus: JobStatus = outcome === 'busy' || outcome === 'no_answer' || outcome === 'failed'
-      ? 'failed'
-      : 'completed';
+    const finalStatus: JobStatus = isUnavailableCallOutcome(outcome) ? 'failed' : 'completed';
     await prisma.callBatchJob.update({
       where: { id: job.id },
       data: {

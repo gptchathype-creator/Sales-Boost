@@ -1,40 +1,109 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { apiFetch } from '../../../entities/session';
+import { createPortal } from 'react-dom';
+import { useNavigate } from 'react-router';
 import {
-  getMockDealershipDetail,
-  getMockDealershipDetailByName,
   STATUS_LABELS,
   type DealershipDetail as Detail,
 } from '../../../shared/lib/admin-panel/mockData';
-import type { DealershipItem, DealershipType } from '../../../shared/api/adminPanel';
+import {
+  excludeDealershipFromAnalyticsPlan,
+  fetchAuditDetail,
+  fetchAnalyticsDealershipDetail,
+  fetchAnalyticsDealershipPlans,
+  fetchDealershipRecommendations,
+  type AnalyticsAISummary,
+  type AnalyticsPlanParticipation,
+  type AuditDetailItem,
+  type DealershipItem,
+  type DealershipType,
+  type RecommendationResult,
+  type RecommendationSignal,
+} from '../../../shared/api/adminPanel';
 import { DealershipModal, formatWorkingHours } from '../../../shared/ui/dealership-modal/DealershipModal';
 import { DealershipPhoneNumbersModal } from '../../../shared/ui/dealership-phone-numbers/DealershipPhoneNumbersModal';
-import { ratingClass, answerRateClass, answerTimeClass, statusBadgeClass, exportPageToPdf } from '../../../shared/lib/admin-panel/utils';
+import { EditIcon, PhoneIcon } from '../../../shared/ui/icons/ActionIcons';
+import { ratingClass, answerRateClass, answerTimeClass, statusBadgeClass, scoreBarColor } from '../../../shared/lib/admin-panel/utils';
 import {
   ACTIVE_BATCH_STORAGE_KEY,
   fetchBatchWithSummary,
   type CallBatchSnapshot,
   type DealershipBatchSummary,
 } from '../../../shared/lib/admin-panel/batchUtils';
+import { EfficiencyActivityChart, type EfficiencyActivitySeries } from '../../../shared/ui/efficiency-activity-chart/EfficiencyActivityChart';
+import { BrutalCard } from '../../../shared/ui/brutal-card';
+import { AnsweredMissedDonut } from '../../../shared/ui/answered-missed-donut';
+import { AnswerRateByHour } from '../../../shared/ui/answer-rate-by-hour';
+import { PlanParticipationTable } from '../../../shared/ui/plan-participation-table';
+import { SlideOver } from '../../../shared/ui/slide-over';
+import { AuditAnalyticsReport } from '../../../widgets/audit-analytics-report';
+import { RecommendationsBlock } from '../../../shared/ui/recommendations-block';
+import { CallOutcomeBreakdown } from '../../../shared/ui/call-outcome-breakdown';
+import { AuditHistoryBlock } from '../../../shared/ui/audit-history-block';
 
 /* ────────────────────── Props ────────────────────── */
+
+type OpenEmployeeHandler = (id: string, options?: { accountId?: string | null }) => void;
 
 type Props = {
   dealershipId: string;
   dealership?: DealershipItem | null;
   onBack: () => void;
-  onOpenEmployee?: (id: string) => void;
+  onOpenEmployee?: OpenEmployeeHandler;
   onOpenBatchDetail?: (batchId: string) => void;
   onDealershipSaved?: (dealership: DealershipItem) => void;
+  onDealershipDeleted?: (dealershipId: string) => void;
+  mode?: 'default' | 'dealerDashboard';
+};
+
+type DealershipOutcomeBreakdown = {
+  completed: number;
+  no_answer: number;
+  busy: number;
+  failed: number;
+  disconnected: number;
+};
+
+type DealershipAnalyticsDetail = Detail & {
+  aiSummary?: AnalyticsAISummary;
+  noAnswers?: number;
+  activitySeries?: EfficiencyActivitySeries;
+  outcomeBreakdown?: DealershipOutcomeBreakdown;
+  communicationBreakdown?: { label: string; percent: number; color: string }[];
+  scriptCompliance?: { block: string; rate: number; hint?: string }[];
 };
 
 /* ────────────────────── KPI Card ────────────────────── */
 
-function KPI({ label, value, cls, suffix }: { label: string; value: string | number; cls?: string; suffix?: string }) {
+function DealershipMetricCard({
+  label,
+  value,
+  description,
+  valueClass,
+  valueSuffix,
+}: {
+  label: string;
+  value: React.ReactNode;
+  description?: React.ReactNode;
+  valueClass?: string;
+  valueSuffix?: string;
+}) {
   return (
-    <div className="sa-card sa-kpi-card">
-      <div className="sa-kpi-label">{label}</div>
-      <div className={`sa-kpi-value sa-kpi-value-large ${cls ?? ''}`}>{value}{suffix ?? ''}</div>
+    <div className="sa-card sa-kpi-card sa-kpi-card-air sa-brutal-card">
+      <div className="sa-kpi-card-top">
+        <div className="sa-kpi-card-heading">{label}</div>
+      </div>
+      <div className="sa-kpi-card-spacer" aria-hidden />
+      <div className="sa-kpi-card-bottom">
+        {valueSuffix ? (
+          <div className="sa-kpi-value-row">
+            <span className={`sa-kpi-value sa-kpi-value-large ${valueClass ?? ''}`}>{value}</span>
+            <span className="sa-kpi-value-suffix">{valueSuffix}</span>
+          </div>
+        ) : (
+          <div className={`sa-kpi-value sa-kpi-value-large ${valueClass ?? ''}`}>{value}</div>
+        )}
+        {description && <div className="sa-kpi-desc">{description}</div>}
+      </div>
     </div>
   );
 }
@@ -43,7 +112,7 @@ function dealershipTypeLabel(type?: DealershipType | null): string {
   return type === 'franchised' ? 'Франчайзинговый' : 'Собственный';
 }
 
-function buildFallbackDetail(dealership: DealershipItem): Detail {
+function buildFallbackDetail(dealership: DealershipItem): DealershipAnalyticsDetail {
   return {
     id: dealership.id,
     name: dealership.name,
@@ -51,6 +120,7 @@ function buildFallbackDetail(dealership: DealershipItem): Detail {
     aiRating: 0,
     answerRate: null,
     avgAnswerTimeSec: null,
+    avgCallDurationSec: null,
     auditsCount: 0,
     employeesCount: dealership.managersCount,
     deltaRating: null,
@@ -62,113 +132,120 @@ function buildFallbackDetail(dealership: DealershipItem): Detail {
     topIssues: [],
     topQuestions: [],
     recommendedTrainings: [],
+    noAnswers: 0,
+    outcomeBreakdown: { completed: 0, no_answer: 0, busy: 0, failed: 0, disconnected: 0 },
+    communicationBreakdown: [],
+    scriptCompliance: [],
   };
 }
 
-/* ────────────────────── Performance Trend (line chart) ────────────────────── */
-
-function TrendChart({ points }: { points: { date: string; avgScore: number; count: number }[] }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  if (points.length === 0) return <div className="sa-chart-empty">Нет данных за период</div>;
-
-  const W = 560, H = 240;
-  const pad = { top: 20, right: 20, bottom: 36, left: 44 };
-  const cw = W - pad.left - pad.right;
-  const ch = H - pad.top - pad.bottom;
-  const step = points.length <= 1 ? 0 : cw / (points.length - 1);
-  const xs = points.map((_, i) => pad.left + i * step);
-  const ys = points.map((p) => pad.top + ch - (p.avgScore / 100) * ch);
-  const pathD = points.map((_, i) => `${i === 0 ? 'M' : 'L'} ${xs[i]} ${ys[i]}`).join(' ');
-
+function CommunicationBreakdown({ data }: { data?: { label: string; percent: number; color: string }[] }) {
+  const visible = (data ?? []).filter((item) => item.percent > 0);
+  if (visible.length === 0) return <div className="sa-chart-empty">Нет оценки коммуникации</div>;
   return (
-    <div className="sa-chart-wrap">
-      <h3 className="sa-chart-title">Динамика эффективности</h3>
-      <svg width="100%" height={H} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMidYMid meet" onMouseLeave={() => setHoverIdx(null)}>
-        <defs>
-          <linearGradient id="dtFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#6366F1" stopOpacity="0.18" />
-            <stop offset="100%" stopColor="#6366F1" stopOpacity="0.02" />
-          </linearGradient>
-        </defs>
-        {[0, 25, 50, 75, 100].map((v) => {
-          const y = pad.top + ch - (v / 100) * ch;
-          return (
-            <g key={v}>
-              <line x1={pad.left} y1={y} x2={pad.left + cw} y2={y} stroke="var(--sa-divider)" strokeWidth="1" strokeDasharray="4" />
-              <text x={pad.left - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--sa-text-secondary)">{v}</text>
-            </g>
-          );
-        })}
-        {points.map((p, i) => (
-          <text key={p.date} x={xs[i]} y={H - 6} textAnchor="middle" fontSize="10" fill="var(--sa-text-secondary)">
-            {p.date.slice(5)}
-          </text>
-        ))}
-        <path d={`${pathD} L ${xs[xs.length - 1]} ${pad.top + ch} L ${xs[0]} ${pad.top + ch} Z`} fill="url(#dtFill)" />
-        <path d={pathD} fill="none" stroke="#6366F1" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-        {points.map((_, i) => (
-          <rect key={`hit-${i}`} x={xs[i] - step / 2} y={pad.top} width={step || 40} height={ch} fill="transparent" onMouseEnter={() => setHoverIdx(i)} />
-        ))}
-        {hoverIdx !== null && <line x1={xs[hoverIdx]} y1={pad.top} x2={xs[hoverIdx]} y2={pad.top + ch} stroke="var(--sa-text-secondary)" strokeWidth="1" strokeDasharray="3" opacity="0.4" />}
-        {points.map((p, i) => (
-          <circle key={p.date} cx={xs[i]} cy={ys[i]} r={hoverIdx === i ? 6 : 4} fill={hoverIdx === i ? '#fff' : '#6366F1'} stroke={hoverIdx === i ? '#6366F1' : 'none'} strokeWidth={hoverIdx === i ? 2.5 : 0} style={{ transition: 'r .15s, fill .15s', cursor: 'pointer' }} />
-        ))}
-        {hoverIdx !== null && (() => {
-          const p = points[hoverIdx];
-          const tw = 150, th = 62;
-          const tx = Math.min(Math.max(xs[hoverIdx] - tw / 2, 4), W - tw - 4);
-          const ty = ys[hoverIdx] - th - 14;
-          return (
-            <g>
-              <rect x={tx} y={ty} width={tw} height={th} rx="8" fill="#1F2937" opacity="0.92" />
-              <text x={tx + 12} y={ty + 18} fontSize="11" fill="#D1D5DB">Дата: {p.date}</text>
-              <text x={tx + 12} y={ty + 34} fontSize="11" fill="#F9FAFB" fontWeight="600">Балл: {p.avgScore}</text>
-              <text x={tx + 12} y={ty + 50} fontSize="11" fill="#D1D5DB">Проверок: {p.count}</text>
-            </g>
-          );
-        })()}
-      </svg>
+    <div className="sa-comm-grid">
+      {visible.map((item) => (
+        <div key={item.label} className="sa-comm-stat">
+          <div className="sa-comm-stat-bar" style={{ background: item.color, width: `${Math.max(item.percent, 4)}%` }} />
+          <div className="sa-comm-stat-info">
+            <span className="sa-comm-stat-label">{item.label}</span>
+            <span className="sa-comm-stat-pct" style={{ color: item.color }}>{item.percent}%</span>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
 
-/* ────────────────────── Heatmap ────────────────────── */
-
-const CLOSED_HOURS = new Set([0, 1, 2, 3, 4, 5, 6, 7, 21, 22, 23]);
-
-function Heatmap({ hourly }: { hourly: number[] }) {
-  const [hover, setHover] = useState<number | null>(null);
-  if (!hourly || hourly.length === 0) return <div className="sa-chart-empty">Нет данных</div>;
-  const working = hourly.filter((_, h) => !CLOSED_HOURS.has(h));
-  const mx = Math.max(...working, 1);
+function ScriptCompliance({ data }: { data?: { block: string; rate: number; hint?: string }[] }) {
+  if (!data || data.length === 0) return <div className="sa-chart-empty">Нет рассчитанных категорий</div>;
   return (
-    <div className="sa-chart-wrap sa-heatmap-fill">
-      <h3 className="sa-chart-title">Дозвон по часам</h3>
-      <div className="sa-heatmap-grid-12" onMouseLeave={() => setHover(null)}>
-        {hourly.slice(0, 24).map((pct, h) => {
-          const closed = CLOSED_HOURS.has(h);
-          const bg = closed ? 'rgba(17,24,39,0.05)' : `rgba(34,197,94,${0.15 + (pct / mx) * 0.85})`;
-          return (
-            <div key={h} className={`sa-heatmap-cell ${hover === h ? 'sa-heatmap-cell-hover' : ''} ${closed ? 'sa-heatmap-closed' : ''}`} style={{ backgroundColor: bg }} onMouseEnter={() => setHover(h)}>
-              <span className="sa-heatmap-label">{h}</span>
-              {hover === h && (
-                <div className="sa-heatmap-tooltip">
-                  <div>Час: {h}:00</div>
-                  {closed ? <div>Салон закрыт</div> : <><div>Дозвон: {pct.toFixed(0)}%</div></>}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+    <div className="sa-hbar-list sa-hbar-list-thin">
+      {[...data].sort((a, b) => a.rate - b.rate).map((item) => (
+        <div key={item.block} className="sa-hbar-row" title={item.hint}>
+          <span className="sa-hbar-label">{item.block}</span>
+          <div className="sa-hbar-track">
+            <div
+              className="sa-hbar-fill"
+              style={{ width: `${item.rate}%`, background: scoreBarColor(item.rate) }}
+            />
+          </div>
+          <span className={`sa-hbar-score ${ratingClass(item.rate)}`}>{item.rate}%</span>
+        </div>
+      ))}
     </div>
   );
 }
 
 /* ────────────────────── Employees table ────────────────────── */
 
-function EmployeesTable({ employees, onOpenEmployee }: { employees: Detail['employees']; onOpenEmployee?: (id: string) => void }) {
+function EmployeeComparisonModal({
+  rows,
+  onClose,
+  onOpenEmployee,
+}: {
+  rows: Detail['employees'];
+  onClose: () => void;
+  onOpenEmployee?: OpenEmployeeHandler;
+}) {
+  return (
+    <MetricComparisonModal
+      open={rows.length >= 2}
+      onClose={onClose}
+      title="Сравнение менеджеров салона"
+      columns={rows.map((row) => ({
+        id: row.id,
+        label: row.name,
+        onOpen: onOpenEmployee
+          ? () => onOpenEmployee(row.id, { accountId: row.accountId })
+          : undefined,
+      }))}
+      metrics={[
+        {
+          key: 'aiRating',
+          label: 'AI-рейтинг',
+          higherBetter: true,
+          values: rows.map((row) => row.aiRating),
+        },
+        {
+          key: 'auditsCount',
+          label: 'Проверки',
+          higherBetter: true,
+          values: rows.map((row) => row.auditsCount),
+        },
+      ]}
+      extraRows={[
+        {
+          key: 'status',
+          label: 'Статус',
+          cells: rows.map((row) => row.status),
+        },
+      ]}
+      aiLevel="dealership-managers"
+      aiItems={rows.map((row) => ({ ...row, fullName: row.name }))}
+    />
+  );
+}
+
+function EmployeesTable({ employees, onOpenEmployee }: { employees: Detail['employees']; onOpenEmployee?: OpenEmployeeHandler }) {
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [comparisonOpen, setComparisonOpen] = useState(false);
+  const selectedRows = employees.filter((employee) => selectedIds.includes(employee.id));
+
+  function toggleEmployee(id: string) {
+    const employee = employees.find((item) => item.id === id);
+    if (employee && employee.auditsCount === 0) return;
+    setSelectedIds((current) => {
+      if (current.includes(id)) return current.filter((item) => item !== id);
+      if (current.length >= 6) return current;
+      return [...current, id];
+    });
+  }
+
+  function openEmployee(employee: Detail['employees'][number]) {
+    onOpenEmployee?.(employee.id, { accountId: employee.accountId });
+  }
+
   if (employees.length === 0) return <div className="sa-meta" style={{ padding: 24, textAlign: 'center' }}>Нет данных о сотрудниках</div>;
   return (
     <>
@@ -176,10 +253,10 @@ function EmployeesTable({ employees, onOpenEmployee }: { employees: Detail['empl
         <table className="sa-table sa-table-sortable">
           <thead>
             <tr>
+              <th style={{ width: 44 }} />
               <th>Сотрудник</th>
               <th className="sa-text-right">AI-рейтинг</th>
               <th className="sa-text-right">Проверки</th>
-              <th>Типовая ошибка</th>
               <th>Статус</th>
             </tr>
           </thead>
@@ -188,18 +265,26 @@ function EmployeesTable({ employees, onOpenEmployee }: { employees: Detail['empl
               <tr
                 key={e.id}
                 className="sa-row-clickable"
-                onClick={() => onOpenEmployee?.(e.id)}
+                onClick={() => openEmployee(e)}
                 role="button"
                 tabIndex={0}
-                onKeyDown={(ev) => ev.key === 'Enter' && onOpenEmployee?.(e.id)}
+                onKeyDown={(ev) => ev.key === 'Enter' && openEmployee(e)}
               >
+                <td onClick={(event) => event.stopPropagation()}>
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(e.id)}
+                    disabled={e.auditsCount === 0 || (!selectedIds.includes(e.id) && selectedIds.length >= 6)}
+                    onChange={() => toggleEmployee(e.id)}
+                    aria-label={`Выбрать ${e.name}`}
+                  />
+                </td>
                 <td style={{ fontWeight: 600 }}>{e.name}</td>
                 <td className="sa-text-right"><span className={ratingClass(e.aiRating)}>{e.aiRating}</span></td>
                 <td className="sa-text-right">{e.auditsCount}</td>
-                <td>{e.typicalError}</td>
                 <td>
-                  <span className={`sa-emp-status ${e.status === 'Нуждается в обучении' ? 'sa-emp-warn' : e.status === 'Стажёр' ? 'sa-emp-trainee' : ''}`}>
-                    {e.status}
+                  <span className={statusBadgeClass(e.status)}>
+                    {STATUS_LABELS[e.status as keyof typeof STATUS_LABELS] ?? e.status}
                   </span>
                 </td>
               </tr>
@@ -207,100 +292,196 @@ function EmployeesTable({ employees, onOpenEmployee }: { employees: Detail['empl
           </tbody>
         </table>
       </div>
+      {selectedRows.length > 0 && createPortal(
+        <div className="theme-brutal" style={{ position: 'fixed', left: 24, right: 24, bottom: 24, zIndex: 60, display: 'flex', justifyContent: 'center', pointerEvents: 'none' }}>
+          <div className="sa-card" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', pointerEvents: 'auto', boxShadow: '0 16px 40px rgba(15,23,42,.18)' }}>
+            <strong>Выбрано: {selectedRows.length}</strong>
+            <button type="button" className="sa-btn-outline" disabled={selectedRows.length < 2} onClick={() => setComparisonOpen(true)}>Сравнить</button>
+            <button type="button" className="sa-btn-text" onClick={() => setSelectedIds([])}>Сбросить</button>
+          </div>
+        </div>,
+        document.body,
+      )}
+      {comparisonOpen && (
+        <EmployeeComparisonModal rows={selectedRows} onClose={() => setComparisonOpen(false)} onOpenEmployee={onOpenEmployee} />
+      )}
     </>
   );
 }
 
 /* ────────────────────── Top Issues ────────────────────── */
 
-function TopIssues({ detail }: { detail: Detail }) {
+function TopIssues({ detail }: { detail: DealershipAnalyticsDetail }) {
   return (
     <div className="sa-detail-insights">
-      <div className="sa-card" style={{ flex: 1 }}>
+      <div className="sa-card">
         <h3 className="sa-card-heading">ТОП-5 типовых ошибок</h3>
         <ul className="sa-issue-list">
           {detail.topIssues.map((item, i) => (
             <li key={i} className="sa-issue-item">
-              <span className="sa-issue-name">{item.issue}</span>
+              <span className="sa-issue-index">{i + 1}</span>
+              <span className="sa-issue-name" title={item.issue}>{item.issue}</span>
               <span className="sa-issue-pct">{item.percent}%</span>
               <div className="sa-issue-bar"><div className="sa-issue-bar-fill" style={{ width: `${item.percent}%` }} /></div>
             </li>
           ))}
         </ul>
       </div>
-      <div className="sa-card" style={{ flex: 1 }}>
+      <div className="sa-card">
         <h3 className="sa-card-heading">ТОП-5 сложных вопросов</h3>
-        <ol className="sa-question-list">
+        <ul className="sa-issue-list">
           {detail.topQuestions.map((q, i) => (
-            <li key={i}>{q}</li>
+            <li key={i} className="sa-issue-item sa-question-item">
+              <span className="sa-issue-index">{i + 1}</span>
+              <span className="sa-issue-name">{q}</span>
+              <span className="sa-issue-pct sa-issue-pct-ghost" aria-hidden>00%</span>
+              <div className="sa-question-rule" aria-hidden />
+            </li>
           ))}
-        </ol>
-      </div>
-      <div className="sa-card" style={{ flex: 1 }}>
-        <h3 className="sa-card-heading">Рекомендованные тренировки</h3>
-        <div className="sa-training-list">
-          {detail.recommendedTrainings.map((t, i) => (
-            <div key={i} className="sa-training-item">
-              <div>
-                <div style={{ fontWeight: 600, marginBottom: 2 }}>{t.title}</div>
-                <div className="sa-meta">{t.description}</div>
-              </div>
-              <button className="sa-btn-outline sa-btn-sm" disabled title="Скоро">Назначить</button>
-            </div>
-          ))}
-        </div>
+        </ul>
       </div>
     </div>
   );
 }
 
-/* ────────────────────── Audit History ────────────────────── */
-
-function AuditHistory({ audits }: { audits: Detail['audits'] }) {
-  if (audits.length === 0) return <div className="sa-meta" style={{ padding: 24, textAlign: 'center' }}>Нет проверок за период</div>;
+function Recommendations({
+  items,
+  onOpenProblem,
+}: {
+  items: DealershipAnalyticsDetail['recommendedTrainings'];
+  onOpenProblem?: (issue: string) => void;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="sa-card sa-recommendations-empty">
+        <div className="sa-recommendations-empty-title">Пока нет рекомендаций</div>
+        <div className="sa-training-item-desc">Когда появятся повторяющиеся ошибки, здесь будут конкретные шаги по улучшению.</div>
+      </div>
+    );
+  }
   return (
-    <div className="sa-table-wrap">
-      <table className="sa-table">
-        <thead>
-          <tr>
-            <th>Дата</th>
-            <th>Тип</th>
-            <th>Сотрудник</th>
-            <th className="sa-text-right">Балл</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {audits.slice(0, 20).map((a) => (
-            <tr key={a.id}>
-              <td>{new Date(a.date).toLocaleDateString('ru-RU')}</td>
-              <td>{a.type === 'training' ? 'Тренажёр' : 'Звонок'}</td>
-              <td>{a.employeeName}</td>
-              <td className="sa-text-right"><span className={ratingClass(a.score)}>{a.score}</span></td>
-              <td><button className="sa-btn-text sa-btn-sm" title="Скоро">Открыть разбор</button></td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div className="sa-recommendations-grid">
+      {items.map((t, i) => (
+        <article key={i} className="sa-recommendation-card">
+          <div className="sa-recommendation-card-index" aria-hidden>{i + 1}</div>
+          <div className="sa-recommendation-card-body">
+            <h3 className="sa-recommendation-card-title">{t.title}</h3>
+            <p className="sa-recommendation-card-desc">{t.description}</p>
+          </div>
+          {onOpenProblem && (
+            <button type="button" className="sa-btn-text sa-recommendation-card-action" onClick={() => onOpenProblem(t.title)}>
+              Открыть проверки →
+            </button>
+          )}
+        </article>
+      ))}
     </div>
   );
 }
 
 /* ────────────────────── Main Component ────────────────────── */
 
-export function DealershipDetail({ dealershipId, dealership, onBack, onOpenEmployee, onOpenBatchDetail, onDealershipSaved }: Props) {
+export function DealershipDetail({ dealershipId, dealership, onBack, onOpenEmployee, onOpenBatchDetail, onDealershipSaved, onDealershipDeleted, mode = 'default' }: Props) {
+  const navigate = useNavigate();
+  const isDealerDashboard = mode === 'dealerDashboard';
+  const [realDetail, setRealDetail] = useState<DealershipAnalyticsDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [planParticipation, setPlanParticipation] = useState<AnalyticsPlanParticipation[]>([]);
+  const [planActionStatus, setPlanActionStatus] = useState<string | null>(null);
+  const [excludingPlanId, setExcludingPlanId] = useState<string | null>(null);
   const detail = useMemo(
-    () => getMockDealershipDetail(dealershipId) || (dealership?.name ? getMockDealershipDetailByName(dealership.name) : null) || (dealership ? buildFallbackDetail(dealership) : null),
-    [dealershipId, dealership],
+    () => realDetail || (dealership ? buildFallbackDetail(dealership) : null),
+    [dealershipId, dealership, realDetail],
   );
-  const [checkLoading, setCheckLoading] = useState(false);
-  const [checkStatus, setCheckStatus] = useState<string | null>(null);
   const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
   const [activeBatch, setActiveBatch] = useState<CallBatchSnapshot | null>(null);
   const [batchSummary, setBatchSummary] = useState<DealershipBatchSummary | null>(null);
   const [editDealershipOpen, setEditDealershipOpen] = useState(false);
   const [phoneNumbersOpen, setPhoneNumbersOpen] = useState(false);
-  const hasActiveManual = !!activeBatch && (activeBatch.status === 'running' || activeBatch.status === 'paused');
+  const [analyticsDrawerOpen, setAnalyticsDrawerOpen] = useState(false);
+  const [analyticsDrawerDetail, setAnalyticsDrawerDetail] = useState<AuditDetailItem | null>(null);
+  const [analyticsDrawerLoading, setAnalyticsDrawerLoading] = useState(false);
+  const [analyticsDrawerError, setAnalyticsDrawerError] = useState<string | null>(null);
+  const [recommendations, setRecommendations] = useState<RecommendationResult | null>(null);
+  const [recommendationsError, setRecommendationsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setDetailLoading(true);
+    setDetailError(null);
+    setRecommendationsError(null);
+    Promise.all([
+      fetchAnalyticsDealershipDetail(dealershipId),
+      fetchAnalyticsDealershipPlans(dealershipId),
+      fetchDealershipRecommendations(dealershipId),
+    ])
+      .then(([item, plans, recommendationResponse]) => {
+        if (!cancelled) {
+          setRealDetail(item as DealershipAnalyticsDetail | null);
+          setPlanParticipation(plans);
+          setRecommendations(recommendationResponse.recommendations);
+          setDetailLoading(false);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setRealDetail(null);
+          setPlanParticipation([]);
+          setRecommendations(null);
+          setRecommendationsError('Не удалось загрузить рекомендации.');
+          setDetailError(error instanceof Error ? error.message : 'Не удалось загрузить данные точки');
+          setDetailLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dealershipId]);
+
+  async function reloadPlanParticipation() {
+    const plans = await fetchAnalyticsDealershipPlans(dealershipId);
+    setPlanParticipation(plans);
+  }
+
+  async function handleExcludePlan(plan: AnalyticsPlanParticipation) {
+    const confirmed = window.confirm(`Исключить точку «${detail?.name ?? ''}» из расписания «${plan.name}»?`);
+    if (!confirmed) return;
+    setPlanActionStatus(null);
+    setExcludingPlanId(plan.id);
+    try {
+      await excludeDealershipFromAnalyticsPlan(dealershipId, plan.id);
+      await reloadPlanParticipation();
+      setPlanActionStatus('Точка исключена из расписания');
+    } catch (error) {
+      setPlanActionStatus(error instanceof Error ? error.message : 'Не удалось исключить точку из расписания');
+    } finally {
+      setExcludingPlanId(null);
+    }
+  }
+
+  function closeAnalyticsDrawer() {
+    setAnalyticsDrawerOpen(false);
+    setAnalyticsDrawerLoading(false);
+    setAnalyticsDrawerError(null);
+    setAnalyticsDrawerDetail(null);
+  }
+
+  async function handleOpenCallDetail(auditId: string) {
+    setAnalyticsDrawerOpen(true);
+    setAnalyticsDrawerDetail(null);
+    setAnalyticsDrawerError(null);
+    setAnalyticsDrawerLoading(true);
+    try {
+      const detail = await fetchAuditDetail(auditId);
+      if (!detail) throw new Error('Аналитика звонка не найдена или ещё не готова.');
+      setAnalyticsDrawerDetail(detail);
+    } catch (error) {
+      setAnalyticsDrawerError(error instanceof Error ? error.message : 'Не удалось загрузить аналитику звонка.');
+    } finally {
+      setAnalyticsDrawerLoading(false);
+    }
+  }
 
   useEffect(() => {
     try {
@@ -344,135 +525,194 @@ export function DealershipDetail({ dealershipId, dealership, onBack, onOpenEmplo
     };
   }, [activeBatchId, detail?.id, detail?.name]);
 
+  if (detailLoading) {
+    return (
+      <div>
+        {!isDealerDashboard && <button className="sa-btn-text" onClick={onBack}>← Точки</button>}
+        <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>Загружаем данные точки...</div>
+      </div>
+    );
+  }
+
+  if (detailError) {
+    return (
+      <div>
+        {!isDealerDashboard && <button className="sa-btn-text" onClick={onBack}>← Точки</button>}
+        <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>{detailError}</div>
+      </div>
+    );
+  }
+
   if (!detail) {
     return (
       <div>
-        <button className="sa-btn-text" onClick={onBack}>← Автосалоны</button>
-        <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>Автосалон не найден</div>
+        {!isDealerDashboard && <button className="sa-btn-text" onClick={onBack}>← Точки</button>}
+        <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>Точка не найдена</div>
       </div>
     );
   }
 
   const deltaSign = detail.deltaRating !== null ? (detail.deltaRating > 0 ? '+' : '') : '';
   const deltaText = detail.deltaRating !== null ? `${deltaSign}${detail.deltaRating}` : '—';
-  const deltaCls = detail.deltaRating !== null
-    ? detail.deltaRating > 0 ? 'sa-score-green' : detail.deltaRating < -5 ? 'sa-score-red' : 'sa-score-orange'
-    : '';
-
-  async function handleDealershipCheck() {
-    setCheckLoading(true);
-    setCheckStatus(null);
-    try {
-      const numsRes = await apiFetch('/api/admin/test-numbers');
-      const numsData = await numsRes.json().catch(() => ({}));
-      const numbers = Array.isArray(numsData?.numbers) ? numsData.numbers.map((x: unknown) => String(x)).filter((x: string) => x.trim()) : [];
-      if (!numbers.length) {
-        throw new Error('Нет тестовых номеров. Добавьте VOX_TEST_TO или VOX_TEST_NUMBERS');
-      }
-      const res = await apiFetch('/api/admin/call-batches', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'single_dealership',
-          title: `Проверка салона ${detail.name}`,
-          maxConcurrency: 1,
-          startIntervalMs: 250,
-          maxAttempts: 3,
-          jobs: [{
-            dealershipId: detail.id,
-            dealershipName: detail.name,
-            phone: numbers[0],
-          }],
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || 'Не удалось запустить проверку');
-      const batchId = String(data.batchId || '');
-      if (!batchId) throw new Error('Сервер не вернул batchId');
-      setCheckStatus('Проверка запущена');
-      setActiveBatchId(batchId);
-      try { localStorage.setItem(ACTIVE_BATCH_STORAGE_KEY, batchId); } catch {}
-    } catch (e: unknown) {
-      let message = e instanceof Error ? e.message : 'Ошибка запуска проверки';
-      if (message.includes('Уже есть активная ручная проверка')) {
-        message = 'Уже есть активная ручная проверка. Управляйте ею в трее проверок в правом нижнем углу.';
-      }
-      setCheckStatus(message);
-    } finally {
-      setCheckLoading(false);
-    }
-  }
+  const dealershipNoAnswers = detail.noAnswers ?? detail.outcomeBreakdown?.no_answer ?? 0;
+  const dealershipCalls = detail.auditsCount || Object.values(detail.outcomeBreakdown ?? {}).reduce((sum, value) => sum + value, 0);
+  const dealershipAnswerRate = detail.answerRate ?? 0;
+  const hourlyAnswerRate = detail.hourlyAnswerRate?.length === 24 ? detail.hourlyAnswerRate : [];
 
   return (
-    <div className="sa-detail-root">
+    <div className="sa-detail-root sa-dealership-detail">
       {/* Breadcrumb */}
-      <div className="sa-breadcrumb">
-        <button className="sa-btn-text" onClick={onBack}>Автосалоны</button>
-        <span className="sa-breadcrumb-sep">→</span>
-        <span>{detail.name}</span>
-      </div>
+      {!isDealerDashboard && (
+        <div className="sa-breadcrumb">
+          <button className="sa-btn-text" onClick={onBack}>Точки</button>
+          <span className="sa-breadcrumb-sep">→</span>
+          <span>{detail.name}</span>
+        </div>
+      )}
 
       {/* Header */}
       <div className="sa-detail-header">
         <div>
-          <h1 className="sa-page-title" style={{ marginBottom: 4 }}>{detail.name}</h1>
+          <div className="sa-holding-title-row" style={{ marginBottom: 4 }}>
+            <h1 className="sa-page-title">{detail.name}</h1>
+            {!isDealerDashboard && (
+              <span className={statusBadgeClass(detail.status)}>{STATUS_LABELS[detail.status]}</span>
+            )}
+          </div>
           <p className="sa-page-subtitle" style={{ marginBottom: 0 }}>
             {dealership?.city || detail.city} · {dealershipTypeLabel(dealership?.type)} · {formatWorkingHours(dealership)}
           </p>
         </div>
         <div className="sa-detail-header-right">
-          <span className={statusBadgeClass(detail.status)}>{STATUS_LABELS[detail.status]}</span>
-          <button className="sa-btn-outline" onClick={() => setPhoneNumbersOpen(true)}>Номера телефонов</button>
-          <button className="sa-btn-outline" onClick={() => setEditDealershipOpen(true)}>Редактировать</button>
-          <button
-            className="sa-btn-danger"
-            onClick={handleDealershipCheck}
-            disabled={checkLoading || hasActiveManual}
-            title={hasActiveManual ? 'Уже есть активная ручная проверка — управляйте ею в трее проверок.' : undefined}
-          >
-            <span className="sa-btn-danger-dot" />
-            {checkLoading ? 'Запуск...' : 'Проверить автосалон'}
-          </button>
-          <button className="sa-btn-outline" onClick={() => exportPageToPdf(`Автосалон_${detail.name}`)}>Экспорт PDF</button>
+          {!isDealerDashboard && (
+            <button className="sa-btn-brutal-3d" onClick={() => setPhoneNumbersOpen(true)}>
+              <PhoneIcon />
+              Номера телефонов
+            </button>
+          )}
+          {!isDealerDashboard && (
+            <button className="sa-btn-brutal-3d" onClick={() => setEditDealershipOpen(true)}>
+              <EditIcon />
+              Редактировать
+            </button>
+          )}
         </div>
       </div>
-      {checkStatus && <div className="sa-batch-live-note" style={{ marginTop: -8, marginBottom: 8 }}>{checkStatus}</div>}
-      {activeBatch && batchSummary && !checkStatus && (
+      {activeBatch && batchSummary && (
         <div className="sa-meta" style={{ marginTop: -8, marginBottom: 12 }}>
-          Сейчас идёт проверка этого автосалона ({batchSummary.completed}/{batchSummary.total}). Детали и управление — в трее проверок справа внизу.
+          Сейчас идёт проверка этой точки ({batchSummary.completed}/{batchSummary.total}). Детали и управление — в трее проверок справа внизу.
+        </div>
+      )}
+      {dealershipNoAnswers > 0 && (
+        <div className="sa-batch-live-error" style={{ marginTop: -4, marginBottom: 16 }}>
+          Недозвоны: {dealershipNoAnswers} из {dealershipCalls} звонков. Проверьте рабочие часы, доступность номеров и расписания прозвона.
         </div>
       )}
 
-      {/* KPI */}
-      <div className="sa-kpi-grid" style={{ marginBottom: 32 }}>
-        <KPI label="AI-рейтинг" value={detail.aiRating} cls={ratingClass(detail.aiRating)} />
-        <KPI label="Динамика" value={deltaText} cls={deltaCls} />
-        <KPI label="Проверки" value={detail.auditsCount} />
-        <KPI label="Сотрудники" value={detail.employeesCount} />
-        <KPI label="Тип автосалона" value={dealershipTypeLabel(dealership?.type)} />
-        <KPI label="Время работы" value={formatWorkingHours(dealership)} />
-        <KPI
-          label="Дозвон"
-          value={detail.answerRate !== null ? `${detail.answerRate}%` : '—'}
-          cls={detail.answerRate !== null ? answerRateClass(detail.answerRate) : ''}
+      <section className="sa-section sa-section-metrics" style={{ marginBottom: 32 }}>
+        <h2 className="sa-section-title">Ключевые метрики</h2>
+        <div className="sa-kpi-grid">
+          <DealershipMetricCard
+            label="AI рейтинг"
+            value={detail.aiRating}
+            valueSuffix="из 100"
+            valueClass={ratingClass(detail.aiRating)}
+            description={(
+              <>
+                Динамика за 30 дней{' '}
+                <span className={`sa-kpi-delta${detail.deltaRating !== null ? (detail.deltaRating > 0 ? ' is-up' : detail.deltaRating < 0 ? ' is-down' : '') : ''}`}>
+                  {deltaText}
+                </span>
+              </>
+            )}
+          />
+          <DealershipMetricCard
+            label="Проверки"
+            value={detail.auditsCount}
+            description="За выбранный период"
+          />
+          <DealershipMetricCard
+            label="Сотрудники"
+            value={detail.employeesCount}
+            description="На точке"
+          />
+          <DealershipMetricCard
+            label="Дозвон"
+            value={detail.answerRate !== null ? `${detail.answerRate}%` : '—'}
+            valueClass={detail.answerRate !== null ? answerRateClass(detail.answerRate) : undefined}
+            description="Процент принятых звонков"
+          />
+          <DealershipMetricCard
+            label="Время ответа"
+            value={detail.avgAnswerTimeSec !== null ? detail.avgAnswerTimeSec : '—'}
+            valueSuffix={detail.avgAnswerTimeSec !== null ? 'с' : undefined}
+            valueClass={detail.avgAnswerTimeSec !== null ? answerTimeClass(detail.avgAnswerTimeSec) : undefined}
+            description={`Время звонка: ${detail.avgCallDurationSec != null ? `${detail.avgCallDurationSec}с` : '—'}`}
+          />
+        </div>
+      </section>
+
+      {/* Schedules */}
+      <section className="sa-section" style={{ marginBottom: 32 }}>
+        <div className="sa-section-header-row" style={{ marginBottom: 12 }}>
+          <h2 className="sa-section-title" style={{ marginBottom: 0 }}>Участвует в расписаниях</h2>
+          {!isDealerDashboard && (
+            <button type="button" className="sa-btn-text" onClick={() => navigate('/call-settings/plans')}>
+              Настроить расписания →
+            </button>
+          )}
+        </div>
+        {planActionStatus && <div className="sa-meta" style={{ marginBottom: 10 }}>{planActionStatus}</div>}
+        <PlanParticipationTable
+          plans={planParticipation}
+          excludingPlanId={excludingPlanId}
+          onOpenPlan={(id) => navigate(`/call-settings/plans/${encodeURIComponent(id)}/edit`)}
+          onExcludePlan={handleExcludePlan}
+          readOnly={isDealerDashboard}
+          variant="dealership"
         />
-        <KPI
-          label="Время ответа"
-          value={detail.avgAnswerTimeSec !== null ? detail.avgAnswerTimeSec : '—'}
-          cls={detail.avgAnswerTimeSec !== null ? answerTimeClass(detail.avgAnswerTimeSec) : ''}
-          suffix={detail.avgAnswerTimeSec !== null ? 'с' : ''}
-        />
-      </div>
+      </section>
 
       {/* Charts row */}
-      <div className="sa-dashboard-grid" style={{ marginBottom: 32 }}>
-        <div className="sa-card sa-grid-card sa-chart-equal">
-          <TrendChart points={detail.timeSeries} />
+      <section className="sa-section" style={{ marginBottom: 32 }}>
+        <h2 className="sa-section-title">Динамика эффективности</h2>
+        <div className="sa-card sa-holding-detail-block sa-holding-activity-block" style={{ padding: 18, marginBottom: 12 }}>
+          {detail.activitySeries ? (
+            <EfficiencyActivityChart
+              series={detail.activitySeries}
+              showDealershipFilter={false}
+            />
+          ) : (
+            <div className="sa-chart-empty">Нет данных за выбранный период</div>
+          )}
         </div>
-        <div className="sa-card sa-grid-card sa-chart-equal">
-          <Heatmap hourly={detail.hourlyAnswerRate} />
+        <div className="sa-dashboard-grid">
+          <BrutalCard title="Принятые и пропущенные" className="sa-grid-card sa-donut-card">
+            <AnsweredMissedDonut
+              rate={dealershipCalls > 0 ? dealershipAnswerRate : 0}
+              totalCalls={dealershipCalls}
+              embedded
+            />
+          </BrutalCard>
+          <BrutalCard title="Дозвон по часам" className="sa-grid-card sa-chart-equal">
+            <AnswerRateByHour hourly={hourlyAnswerRate} embedded />
+          </BrutalCard>
         </div>
-      </div>
+      </section>
+
+      <section className="sa-section" style={{ marginBottom: 32 }}>
+        <h2 className="sa-section-title">Исходы и категории</h2>
+        <div className="sa-dashboard-grid">
+          <div className="sa-card sa-grid-card">
+            <h3 className="sa-card-heading">Исходы звонков</h3>
+            <CallOutcomeBreakdown data={detail.outcomeBreakdown} />
+          </div>
+          <div className="sa-card sa-grid-card">
+            <h3 className="sa-card-heading">Распределение по категориям</h3>
+            <ScriptCompliance data={detail.scriptCompliance} />
+          </div>
+        </div>
+      </section>
 
       {/* Employees */}
       <section className="sa-section" style={{ marginBottom: 32 }}>
@@ -486,10 +726,40 @@ export function DealershipDetail({ dealershipId, dealership, onBack, onOpenEmplo
         <TopIssues detail={detail} />
       </section>
 
+      <section className="sa-section" style={{ marginBottom: 32 }}>
+        <h2 className="sa-section-title">Рекомендации</h2>
+        <RecommendationsBlock
+          branchId={dealershipId}
+          data={recommendations}
+          loading={detailLoading && !recommendations}
+          error={recommendationsError}
+          onOpen={(signal: RecommendationSignal) => {
+            if ((signal.kind === 'lagging' || signal.kind === 'checklist') && signal.scope === 'quick' && signal.entityId) {
+              onOpenEmployee?.(signal.entityId, { accountId: signal.entityAccountId });
+              return;
+            }
+            if (signal.scope === 'systemic' && signal.kind === 'missed') { navigate('/call-settings/plans'); return; }
+            if (signal.scope === 'systemic' && signal.kind === 'source') { navigate('/analytics'); return; }
+            const params = new URLSearchParams();
+            if (signal.problemCode) params.set('problem', signal.problemCode);
+            if (signal.sourceTypeId) params.set('sourceTypeId', signal.sourceTypeId);
+            if (signal.phoneNumberId) params.set('phoneNumberId', signal.phoneNumberId);
+            if (signal.kind === 'missed') params.set('outcome', 'missed');
+            if (signal.kind === 'answer_speed') params.set('sort', 'answerTimeDesc');
+            params.set('dealership', dealershipId);
+            navigate(`/audits?${params.toString()}`);
+          }}
+        />
+      </section>
+
       {/* Audit history */}
       <section className="sa-section" style={{ marginBottom: 32 }}>
         <h2 className="sa-section-title">История проверок</h2>
-        <AuditHistory audits={detail.audits} />
+        <AuditHistoryBlock
+          variant="dealership"
+          items={detail.audits}
+          onOpenAudit={handleOpenCallDetail}
+        />
       </section>
 
       <DealershipModal
@@ -498,12 +768,38 @@ export function DealershipDetail({ dealershipId, dealership, onBack, onOpenEmplo
         dealership={dealership}
         onClose={() => setEditDealershipOpen(false)}
         onSaved={(saved) => onDealershipSaved?.(saved)}
+        onDeleted={(id) => {
+          setEditDealershipOpen(false);
+          onDealershipDeleted?.(id);
+        }}
       />
       <DealershipPhoneNumbersModal
         dealershipId={dealershipId}
         open={phoneNumbersOpen}
         onClose={() => setPhoneNumbersOpen(false)}
       />
+      <SlideOver
+        open={analyticsDrawerOpen}
+        title={analyticsDrawerDetail?.type === 'trainer' ? 'Отчёт тренировки' : 'Аналитика звонка'}
+        width="xl"
+        onClose={closeAnalyticsDrawer}
+      >
+        {analyticsDrawerLoading ? (
+          <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>Загрузка аналитики...</div>
+        ) : analyticsDrawerError ? (
+          <div className="sa-card" style={{ padding: 20 }}>
+            <div style={{ color: 'var(--tb-status-red)', fontWeight: 700 }}>Не удалось открыть аналитику</div>
+            <div className="sa-meta" style={{ marginTop: 8 }}>{analyticsDrawerError}</div>
+          </div>
+        ) : analyticsDrawerDetail ? (
+          <AuditAnalyticsReport
+            detail={analyticsDrawerDetail}
+            onOpenEmployee={(employeeId) => onOpenEmployee?.(employeeId)}
+          />
+        ) : (
+          <div className="sa-meta" style={{ padding: 48, textAlign: 'center' }}>Выберите звонок.</div>
+        )}
+      </SlideOver>
     </div>
   );
 }
